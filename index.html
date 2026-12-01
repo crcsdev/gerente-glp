@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0f766e">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<title>Controle de Estoque</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --card: #fff; --ink: #1f2933; --muted: #6b7785;
+    --brand: #0f766e; --danger: #b42318; --line: #e2e8f0;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 8px;
+           padding: 12px 16px; background: var(--brand); color: #fff; }
+  header h1 { font-size: 1.1rem; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  main { max-width: 640px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+
+  button { font: inherit; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px;
+           background: #fff; color: var(--ink); cursor: pointer; }
+  button.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
+  button.danger { color: var(--danger); }
+  .back { background: transparent; color: #fff; border: 0; font-size: 1.3rem; padding: 4px 8px; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+          text-align: left; display: flex; flex-direction: column; gap: 4px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .btns { display: flex; gap: 8px; }
+  .btns > button { flex: 1; }
+  .muted { color: var(--muted); font-size: .9rem; }
+  .tabs { display: flex; gap: 8px; }
+  .tabs button { flex: 1; }
+  .tabs .on { background: var(--brand); color: #fff; border-color: var(--brand); }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 4px 0; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  .total td { font-weight: 700; border-top: 1px solid var(--line); }
+
+  dialog { border: 0; border-radius: 14px; padding: 16px; width: min(92vw, 420px); }
+  dialog::backdrop { background: rgba(0, 0, 0, .4); }
+  dialog form { display: flex; flex-direction: column; gap: 10px; }
+  dialog h2 { margin: 0; font-size: 1.1rem; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: .9rem; color: var(--muted); }
+  input, select, textarea { font: inherit; padding: 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .preview { font-weight: 700; }
+  .preview.neg { color: var(--danger); }
+</style>
+</head>
+<body>
+<header id="top"></header>
+<main id="app"></main>
+<dialog id="dlg"></dialog>
+
+<script>
+'use strict';
+
+/* ========== Storage (IndexedDB, single key-value store) ========== */
+const Store = {
+  _db: null,
+  open() {
+    this._db ||= new Promise((resolve, reject) => {
+      const req = indexedDB.open('estoque-db', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('kv');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return this._db;
+  },
+  async load() {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const r = db.transaction('kv').objectStore('kv').get('state');
+      r.onsuccess = () => resolve(r.result || null);
+      r.onerror = () => reject(r.error);
+    });
+  },
+  async save(state) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put(state, 'state');
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+};
+
+/* ========== State and navigation ========== */
+// companies[] -> products[] -> days{ 'YYYY-MM-DD': entry }, plus moves[] per company
+let state = { companies: [] };
+const nav = { screen: 'companies', cid: null, pid: null, tab: 'products', from: '', to: '' };
+
+const $top = document.getElementById('top');
+const $app = document.getElementById('app');
+const $dlg = document.getElementById('dlg');
+
+/* ========== Utilities ========== */
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const num = v => Math.max(0, parseInt(v, 10) || 0);
+const fmtDate = iso => iso.split('-').reverse().join('/');
+const esc = s => String(s).replace(/[&<>"']/g,
+  c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const today = () => {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 10);
+};
+
+const currentCompany = () => state.companies.find(c => c.id === nav.cid);
+const currentProduct = () => currentCompany().products.find(p => p.id === nav.pid);
+
+/* ========== Domain logic ========== */
+// Closing: fulls = opening + dropped - sold; empties = opening + (sold - noReturn) - picked up
+const calcClose = (open, e) => ({
+  full: open.full + e.droppedFull - e.sold,
+  empty: open.empty + (e.sold - e.noReturn) - e.pickedEmpty
+});
+
+// Builds the ordered day list; each opening defaults to the previous closing
+function timeline(product) {
+  let prev = { full: 0, empty: 0 };
+  return Object.keys(product.days).sort().map(date => {
+    const entry = product.days[date];
+    const open = entry.open || prev;
+    const close = calcClose(open, entry);
+    prev = close;
+    return { date, entry, open, close };
+  });
+}
+
+// Suggested opening for a date = closing of the latest earlier day
+function autoOpening(product, date) {
+  const rows = timeline(product).filter(r => r.date < date);
+  return rows.length ? rows[rows.length - 1].close : { full: 0, empty: 0 };
+}
+
+/* ========== Persistence ========== */
+async function commit() {
+  render();
+  await Store.save(state);
+}
+
+/* ========== Dialog helpers ========== */
+function openDialog(html, onSubmit) {
+  $dlg.innerHTML = html;
+  const form = $dlg.querySelector('form');
+  form.onsubmit = e => {
+    e.preventDefault();
+    if (onSubmit(new FormData(form)) !== false) $dlg.close();
+  };
+  $dlg.showModal();
+  return form;
+}
+
+const field = (label, name, value = '', attrs = '') =>
+  `<label>${label}<input name="${name}" value="${esc(value)}" ${attrs}></label>`;
+const numField = (label, name, value = 0) =>
+  field(label, name, value, 'type="number" inputmode="numeric" min="0"');
+const dialogButtons = () => `
+  <div class="btns">
+    <button type="button" data-close>Cancelar</button>
+    <button class="primary">Salvar</button>
+  </div>`;
+
+function askName(title, value, onOk) {
+  openDialog(
+    `<form><h2>${title}</h2>${field('Nome', 'name', value, 'required autofocus')}${dialogButtons()}</form>`,
+    fd => {
+      const name = fd.get('name').trim();
+      if (!name) return false;
+      onOk(name);
+    }
+  );
+}
+
+/* ========== Day form ========== */
+function readDay(fd) {
+  const sold = num(fd.get('sold'));
+  return {
+    open: { full: num(fd.get('openFull')), empty: num(fd.get('openEmpty')) },
+    sold,
+    noReturn: Math.min(num(fd.get('noReturn')), sold), // cannot exceed total sold
+    droppedFull: num(fd.get('droppedFull')),
+    pickedEmpty: num(fd.get('pickedEmpty'))
+  };
+}
+
+function updatePreview(form) {
+  const d = readDay(new FormData(form));
+  const c = calcClose(d.open, d);
+  const box = form.querySelector('#preview');
+  box.textContent = `Fechamento: ${c.full} cheios · ${c.empty} vazios`;
+  box.classList.toggle('neg', c.full < 0 || c.empty < 0);
+}
+
+function fillDayForm(form, product, date) {
+  const saved = product.days[date];
+  const e = saved || { sold: 0, noReturn: 0, droppedFull: 0, pickedEmpty: 0 };
+  const open = (saved && saved.open) || autoOpening(product, date);
+  const values = {
+    openFull: open.full, openEmpty: open.empty, sold: e.sold,
+    noReturn: e.noReturn, droppedFull: e.droppedFull, pickedEmpty: e.pickedEmpty
+  };
+  Object.entries(values).forEach(([k, v]) => { form.elements[k].value = v; });
+  updatePreview(form);
+}
+
+function saveDay(product, fd) {
+  const date = fd.get('date');
+  if (!date) return false;
+  const d = readDay(fd);
+  const auto = autoOpening(product, date);
+  const hasPrev = Object.keys(product.days).some(k => k < date);
+  const sameAsAuto = d.open.full === auto.full && d.open.empty === auto.empty;
+  // null opening = follow the previous closing automatically
+  product.days[date] = { ...d, open: hasPrev && sameAsAuto ? null : d.open };
+  commit();
+}
+
+function openDayForm(date = today()) {
+  const product = currentProduct();
+  const form = openDialog(`
+    <form>
+      <h2>Dia de estoque</h2>
+      ${field('Data', 'date', date, 'type="date" required')}
+      <div class="grid2">${numField('Abertura cheios', 'openFull')}${numField('Abertura vazios', 'openEmpty')}</div>
+      ${numField('Total vendido', 'sold')}
+      ${numField('Vendas sem retorno de vazio', 'noReturn')}
+      <div class="grid2">${numField('Cheios deixados', 'droppedFull')}${numField('Vazios levados', 'pickedEmpty')}</div>
+      <div class="card preview" id="preview"></div>
+      ${dialogButtons()}
+    </form>`, fd => saveDay(product, fd));
+
+  form.elements.date.addEventListener('change', () => fillDayForm(form, product, form.elements.date.value));
+  form.addEventListener('input', () => updatePreview(form));
+  fillDayForm(form, product, date);
+}
+
+/* ========== Movement form ========== */
+function openMoveForm() {
+  const company = currentCompany();
+  const options = '<option value="">— Geral —</option>' +
+    company.products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  openDialog(`
+    <form>
+      <h2>Nova movimentação</h2>
+      ${field('Data', 'date', today(), 'type="date" required')}
+      <label>Produto<select name="productId">${options}</select></label>
+      <label>Anotação<textarea name="text" rows="4" required></textarea></label>
+      ${dialogButtons()}
+    </form>`, fd => {
+      const text = fd.get('text').trim();
+      if (!text) return false;
+      company.moves.push({ id: uid(), date: fd.get('date'), productId: fd.get('productId') || null, text });
+      commit();
+    });
+}
+
+/* ========== Backup ========== */
+function exportBackup() {
+  const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `estoque-backup-${today()}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function importBackup() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'application/json';
+  input.onchange = async () => {
+    try {
+      const data = JSON.parse(await input.files[0].text());
+      if (!Array.isArray(data.companies)) throw new Error('invalid');
+      if (!confirm('Substituir todos os dados atuais pelo backup?')) return;
+      state = data;
+      nav.screen = 'companies';
+      await commit();
+    } catch {
+      alert('Arquivo inválido.');
+    }
+  };
+  input.click();
+}
+
+/* ========== Views ========== */
+function companiesView() {
+  const items = state.companies.map(c => `
+    <button class="card" data-action="open-company" data-id="${c.id}">
+      <strong>${esc(c.name)}</strong>
+      <span class="muted">${c.products.length} produto(s)</span>
+    </button>`).join('') || '<p class="muted">Nenhuma empresa. Adicione a primeira.</p>';
+  return {
+    title: 'Empresas', back: false,
+    html: `${items}
+      <button class="primary" data-action="add-company">+ Empresa</button>
+      <div class="btns">
+        <button data-action="export">Exportar backup</button>
+        <button data-action="import">Importar backup</button>
+      </div>`
+  };
+}
+
+function productsTab(company) {
+  const items = company.products.map(p => {
+    const rows = timeline(p);
+    const last = rows[rows.length - 1];
+    const info = last
+      ? `${fmtDate(last.date)} · Cheios ${last.close.full} · Vazios ${last.close.empty}`
+      : 'Sem lançamentos';
+    return `
+      <button class="card" data-action="open-product" data-id="${p.id}">
+        <strong>${esc(p.name)}</strong>
+        <span class="muted">${info}</span>
+      </button>`;
+  }).join('') || '<p class="muted">Nenhum produto.</p>';
+  return `${items}<button class="primary" data-action="add-product">+ Produto</button>`;
+}
+
+function movesTab(company) {
+  const nameOf = id => (company.products.find(p => p.id === id) || {}).name;
+  const list = [...company.moves].reverse()
+    .filter(m => (!nav.from || m.date >= nav.from) && (!nav.to || m.date <= nav.to))
+    .sort((a, b) => b.date.localeCompare(a.date))
+    .map(m => `
+      <div class="card">
+        <div class="row">
+          <strong>${fmtDate(m.date)}${m.productId && nameOf(m.productId) ? ' · ' + esc(nameOf(m.productId)) : ''}</strong>
+          <button class="danger" data-action="delete-move" data-id="${m.id}">×</button>
+        </div>
+        <span>${esc(m.text).replace(/\n/g, '<br>')}</span>
+      </div>`).join('') || '<p class="muted">Nenhuma movimentação.</p>';
+  return `
+    <div class="grid2">
+      <label>De<input type="date" data-filter="from" value="${nav.from}"></label>
+      <label>Até<input type="date" data-filter="to" value="${nav.to}"></label>
+    </div>
+    ${list}
+    <button class="primary" data-action="add-move">+ Movimentação</button>`;
+}
+
+function companyView() {
+  const c = currentCompany();
+  const tab = (key, label) =>
+    `<button class="${nav.tab === key ? 'on' : ''}" data-action="tab" data-tab="${key}">${label}</button>`;
+  return {
+    title: c.name, back: true,
+    html: `
+      <div class="tabs">${tab('products', 'Produtos')}${tab('moves', 'Movimentações')}</div>
+      ${nav.tab === 'products' ? productsTab(c) : movesTab(c)}
+      <div class="btns">
+        <button data-action="rename-company">Renomear</button>
+        <button class="danger" data-action="delete-company">Excluir empresa</button>
+      </div>`
+  };
+}
+
+function dayCard(r) {
+  const { entry: e, open, close } = r;
+  return `
+    <div class="card">
+      <div class="row">
+        <strong>${fmtDate(r.date)}</strong>
+        <span class="btns">
+          <button data-action="edit-day" data-date="${r.date}">Editar</button>
+          <button class="danger" data-action="delete-day" data-date="${r.date}">×</button>
+        </span>
+      </div>
+      <table>
+        <tr><th></th><th>Cheios</th><th>Vazios</th></tr>
+        <tr><td>Abertura</td><td>${open.full}</td><td>${open.empty}</td></tr>
+        <tr><td>Transporte</td><td>+${e.droppedFull}</td><td>−${e.pickedEmpty}</td></tr>
+        <tr><td>Vendidos</td><td>−${e.sold}</td><td>+${e.sold - e.noReturn}</td></tr>
+        <tr class="total"><td>Fechamento</td><td>${close.full}</td><td>${close.empty}</td></tr>
+      </table>
+      ${e.noReturn ? `<span class="muted">${e.noReturn} venda(s) sem retorno de vazio</span>` : ''}
+    </div>`;
+}
+
+function productView() {
+  const c = currentCompany();
+  const p = currentProduct();
+  const days = timeline(p).reverse().map(dayCard).join('') || '<p class="muted">Nenhum dia lançado.</p>';
+  return {
+    title: `${c.name} · ${p.name}`, back: true,
+    html: `
+      <button class="primary" data-action="add-day">+ Dia de estoque</button>
+      ${days}
+      <div class="btns">
+        <button data-action="rename-product">Renomear</button>
+        <button class="danger" data-action="delete-product">Excluir produto</button>
+      </div>`
+  };
+}
+
+const views = { companies: companiesView, company: companyView, product: productView };
+
+function render() {
+  const v = views[nav.screen]();
+  $top.innerHTML = `${v.back ? '<button class="back" data-action="back">←</button>' : ''}<h1>${esc(v.title)}</h1>`;
+  $app.innerHTML = v.html;
+}
+
+/* ========== Actions (dispatched via data-action) ========== */
+const actions = {
+  back() {
+    nav.screen = nav.screen === 'product' ? 'company' : 'companies';
+    render();
+  },
+  'open-company'(d) { Object.assign(nav, { screen: 'company', cid: d.id, tab: 'products', from: '', to: '' }); render(); },
+  'open-product'(d) { Object.assign(nav, { screen: 'product', pid: d.id }); render(); },
+  tab(d) { nav.tab = d.tab; render(); },
+
+  'add-company'() {
+    askName('Nova empresa', '', name => {
+      state.companies.push({ id: uid(), name, products: [], moves: [] });
+      commit();
+    });
+  },
+  'rename-company'() {
+    const c = currentCompany();
+    askName('Renomear empresa', c.name, name => { c.name = name; commit(); });
+  },
+  'delete-company'() {
+    const c = currentCompany();
+    if (!confirm(`Excluir "${c.name}" e todos os dados?`)) return;
+    state.companies = state.companies.filter(x => x.id !== c.id);
+    nav.screen = 'companies';
+    commit();
+  },
+
+  'add-product'() {
+    const c = currentCompany();
+    askName('Novo produto', '', name => {
+      c.products.push({ id: uid(), name, days: {} });
+      commit();
+    });
+  },
+  'rename-product'() {
+    const p = currentProduct();
+    askName('Renomear produto', p.name, name => { p.name = name; commit(); });
+  },
+  'delete-product'() {
+    const c = currentCompany();
+    const p = currentProduct();
+    if (!confirm(`Excluir "${p.name}" e todos os dias?`)) return;
+    c.products = c.products.filter(x => x.id !== p.id);
+    c.moves.forEach(m => { if (m.productId === p.id) m.productId = null; });
+    nav.screen = 'company';
+    commit();
+  },
+
+  'add-day': () => openDayForm(),
+  'edit-day': d => openDayForm(d.date),
+  'delete-day'(d) {
+    if (!confirm(`Excluir o dia ${fmtDate(d.date)}?`)) return;
+    delete currentProduct().days[d.date];
+    commit();
+  },
+
+  'add-move': openMoveForm,
+  'delete-move'(d) {
+    if (!confirm('Excluir esta movimentação?')) return;
+    const c = currentCompany();
+    c.moves = c.moves.filter(m => m.id !== d.id);
+    commit();
+  },
+
+  export: exportBackup,
+  import: importBackup
+};
+
+/* ========== Events ========== */
+document.addEventListener('click', e => {
+  if (e.target.closest('[data-close]')) { $dlg.close(); return; }
+  const el = e.target.closest('[data-action]');
+  if (el && actions[el.dataset.action]) actions[el.dataset.action](el.dataset);
+});
+
+$app.addEventListener('change', e => {
+  const key = e.target.dataset.filter;
+  if (key) { nav[key] = e.target.value; render(); }
+});
+
+/* ========== Init ========== */
+(async function init() {
+  state = (await Store.load()) || { companies: [] };
+  render();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+})();
+</script>
+</body>
+</html>
