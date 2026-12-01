@@ -1,5 +1,5 @@
 // Network-first with cache fallback, so the app works offline and updates when online
-const CACHE = 'estoque-v1';
+const CACHE = 'inventory-v2';
 const ASSETS = ['./', './index.html', './manifest.json'];
 
 self.addEventListener('install', e => {
