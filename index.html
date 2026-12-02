@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="INVENTORY">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
-<link rel="apple-touch-icon" href="apple-icon.png">
+<link rel="apple-touch-icon" href="icon-192.png">
 <title>INVENTORY</title>
 <style>
   :root {
@@ -33,6 +33,9 @@
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px;
           text-align: left; display: flex; flex-direction: column; gap: 6px; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .row input { flex: 1; min-width: 0; }
+  .kv { display: flex; justify-content: space-between; gap: 12px; }
+  .kv span:last-child { text-align: right; word-break: break-word; }
   .btns { display: flex; gap: 8px; }
   .btns > button { flex: 1; }
   .muted { color: var(--muted); font-size: .9rem; }
@@ -43,8 +46,8 @@
   .tabs .on { background: var(--brand); color: #fff; border-color: var(--brand); }
 
   table { width: 100%; border-collapse: collapse; font-size: .95rem; }
-  th, td { padding: 4px 0; text-align: right; }
-  th:first-child, td:first-child { text-align: left; }
+  th, td { padding: 4px 0 4px 8px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; padding-left: 0; }
   .total td { font-weight: 700; border-top: 1px solid var(--line); }
 
   .stat strong { font-size: 1.4rem; }
@@ -56,14 +59,16 @@
   .wk i { width: 70%; background: var(--brand); min-height: 1px; border-radius: 3px 3px 0 0; }
   .wk b { font-weight: 400; color: var(--muted); }
 
-  dialog { border: 0; border-radius: 14px; padding: 16px; width: min(92vw, 420px); }
+  dialog { border: 0; border-radius: 14px; padding: 16px; width: min(92vw, 420px); max-height: 90vh; overflow: auto; }
   dialog::backdrop { background: rgba(0, 0, 0, .4); }
   dialog form { display: flex; flex-direction: column; gap: 10px; }
   dialog h2 { margin: 0; font-size: 1.1rem; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: .9rem; color: var(--muted); }
+  label.check { flex-direction: row; align-items: center; gap: 8px; }
   /* 16px minimum prevents iOS Safari from zooming on focus */
   input, select, textarea { font: inherit; font-size: 16px; padding: 10px; border: 1px solid var(--line);
                             border-radius: 8px; color: var(--ink); background: #fff; }
+  input[type=checkbox] { width: 20px; height: 20px; padding: 0; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .preview { font-weight: 700; }
   .preview.neg { color: var(--danger); }
@@ -77,11 +82,11 @@
 <script>
 'use strict';
 
-/* ========== Storage (IndexedDB, single key-value store) ========== */
+/* ========== Storage (IndexedDB, key-value store) ========== */
 const Store = {
   _db: null,
   open() {
-    // Internal DB name kept as-is so existing data is preserved after the rename
+    // Internal DB name kept as-is so existing data is preserved
     this._db ||= new Promise((resolve, reject) => {
       const req = indexedDB.open('estoque-db', 1);
       req.onupgradeneeded = () => req.result.createObjectStore('kv');
@@ -90,30 +95,136 @@ const Store = {
     });
     return this._db;
   },
-  async load() {
+  async get(key) {
     const db = await this.open();
     return new Promise((resolve, reject) => {
-      const r = db.transaction('kv').objectStore('kv').get('state');
-      r.onsuccess = () => resolve(r.result || null);
+      const r = db.transaction('kv').objectStore('kv').get(key);
+      r.onsuccess = () => resolve(r.result ?? null);
       r.onerror = () => reject(r.error);
     });
   },
-  async save(state) {
+  async set(key, value) {
     const db = await this.open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction('kv', 'readwrite');
-      tx.objectStore('kv').put(state, 'state');
+      tx.objectStore('kv').put(value, key);
       tx.oncomplete = resolve;
       tx.onerror = () => reject(tx.error);
     });
   }
 };
 
+/* ========== Templates ========== */
+// effects: counterId -> +1 (adds) / -1 (subtracts) per unit entered
+// metric: true => counts as "sales" in the metrics tab
+// showTotal: true => shows the sum of all counters
+const TEMPLATES = {
+  gas: {
+    name: 'Gás (cheios e vazios)',
+    showTotal: true,
+    counters: [{ id: 'full', name: 'Cheios' }, { id: 'empty', name: 'Vazios' }],
+    entryTypes: [
+      { id: 'sold', name: 'Total vendido', effects: { full: -1, empty: 1 }, metric: true },
+      { id: 'noReturn', name: 'Vendas sem retorno de vazio', effects: { empty: -1 }, metric: false },
+      { id: 'dropped', name: 'Cheios deixados (transporte)', effects: { full: 1 }, metric: false },
+      { id: 'picked', name: 'Vazios levados (transporte)', effects: { empty: -1 }, metric: false }
+    ]
+  },
+  retail: {
+    name: 'Varejo simples',
+    showTotal: false,
+    counters: [{ id: 'stock', name: 'Estoque' }],
+    entryTypes: [
+      { id: 'in', name: 'Entradas', effects: { stock: 1 }, metric: false },
+      { id: 'sold', name: 'Vendidos', effects: { stock: -1 }, metric: true },
+      { id: 'loss', name: 'Perdas', effects: { stock: -1 }, metric: false }
+    ]
+  },
+  returnable: {
+    name: 'Vasilhame retornável',
+    showTotal: true,
+    counters: [{ id: 'full', name: 'Cheios' }, { id: 'empty', name: 'Vazios' }],
+    entryTypes: [
+      { id: 'in', name: 'Entrada de cheios', effects: { full: 1 }, metric: false },
+      { id: 'sold', name: 'Vendidos (com troca)', effects: { full: -1, empty: 1 }, metric: true },
+      { id: 'returned', name: 'Vazios devolvidos', effects: { empty: -1 }, metric: false }
+    ]
+  },
+  supplies: {
+    name: 'Insumos / consumo',
+    showTotal: false,
+    counters: [{ id: 'stock', name: 'Estoque' }],
+    entryTypes: [
+      { id: 'in', name: 'Entradas', effects: { stock: 1 }, metric: false },
+      { id: 'used', name: 'Consumo', effects: { stock: -1 }, metric: true },
+      { id: 'loss', name: 'Perdas', effects: { stock: -1 }, metric: false }
+    ]
+  },
+  custom: {
+    name: 'Personalizado',
+    showTotal: false,
+    counters: [{ id: 'stock', name: 'Estoque' }],
+    entryTypes: [
+      { id: 'in', name: 'Entrada', effects: { stock: 1 }, metric: false },
+      { id: 'out', name: 'Saída', effects: { stock: -1 }, metric: true }
+    ]
+  }
+};
+
+// Deep copy of only the configurable part (counters, entry types, total flag)
+const cloneConfig = src => JSON.parse(JSON.stringify({
+  counters: src.counters, entryTypes: src.entryTypes, showTotal: !!src.showTotal
+}));
+
+/* ========== Data migrations ========== */
+const CURRENT_VERSION = 3;
+
+// MIGRATIONS[n] upgrades version n+1 data to version n+2 (v1 data has no version field)
+const MIGRATIONS = [
+  // v1 -> v2: fixed gas fields become the Gas template, keeping the same ids so closings stay identical
+  data => ({
+    version: 2,
+    companies: data.companies.map(c => ({
+      ...c,
+      template: 'gas',
+      ...cloneConfig(TEMPLATES.gas),
+      moves: c.moves || [],
+      products: (c.products || []).map(p => ({
+        ...p,
+        days: Object.fromEntries(Object.entries(p.days || {}).map(([date, e]) => [date, {
+          open: e.open ? { full: e.open.full, empty: e.open.empty } : null,
+          values: { sold: e.sold || 0, noReturn: e.noReturn || 0, dropped: e.droppedFull || 0, picked: e.pickedEmpty || 0 }
+        }]))
+      }))
+    }))
+  }),
+  // v2 -> v3: total flag and company details
+  data => ({
+    ...data,
+    version: 3,
+    companies: data.companies.map(c => ({
+      ...c,
+      showTotal: c.showTotal ?? !!(TEMPLATES[c.template] || {}).showTotal,
+      details: c.details || []
+    }))
+  })
+];
+
+function migrate(data) {
+  let version = data.version || 1;
+  while (version < CURRENT_VERSION) {
+    data = MIGRATIONS[version - 1](data);
+    version = data.version;
+  }
+  return data;
+}
+
 /* ========== State and navigation ========== */
-// companies[] -> products[] -> days{ 'YYYY-MM-DD': entry }, plus moves[] per company
-let state = { companies: [] };
+// company: { counters[], entryTypes[], showTotal, details[], products[{ days{ date: { open, values } } }], moves[] }
+// move: { id, date, productId, text, direction?: 'in'|'out', counterId?, qty? }
+let state = { version: CURRENT_VERSION, companies: [] };
 const nav = {
-  screen: 'companies', cid: null, pid: null, tab: 'products',
+  screen: 'companies', cid: null, pid: null, tab: 'products', detailsOpen: false,
   from: '', to: '',               // movements date filter
   metricProduct: '', period: 30   // metrics filters
 };
@@ -124,6 +235,7 @@ const $dlg = document.getElementById('dlg');
 
 /* ========== Utilities ========== */
 const WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+const DETAIL_SUGGESTIONS = ['CNPJ', 'Inscrição estadual', 'Telefone', 'E-mail', 'Endereço', 'Cidade', 'Responsável'];
 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const num = v => Math.max(0, parseInt(v, 10) || 0);
@@ -153,42 +265,67 @@ const growth = (cur, prev) => (prev ? ((cur - prev) / prev) * 100 : null);
 
 const currentCompany = () => state.companies.find(c => c.id === nav.cid);
 const currentProduct = () => currentCompany().products.find(p => p.id === nav.pid);
+const counterName = (company, id) => (company.counters.find(c => c.id === id) || { name: '?' }).name;
+const sumCounters = (company, obj) => company.counters.reduce((s, c) => s + (obj[c.id] || 0), 0);
 
 /* ========== Stock logic ========== */
-// Closing: fulls = opening + dropped - sold; empties = opening + (sold - noReturn) - picked up
-const calcClose = (open, e) => ({
-  full: open.full + e.droppedFull - e.sold,
-  empty: open.empty + (e.sold - e.noReturn) - e.pickedEmpty
-});
+// Closing per counter = opening + sum(effect * quantity) + movement adjustments
+function calcClose(company, open, values, delta = {}) {
+  const close = {};
+  company.counters.forEach(c => {
+    close[c.id] = (open[c.id] || 0) + (delta[c.id] || 0) + company.entryTypes
+      .reduce((sum, t) => sum + (t.effects[c.id] || 0) * (values[t.id] || 0), 0);
+  });
+  return close;
+}
 
-// Builds the ordered day list; each opening defaults to the previous closing
-function timeline(product) {
-  let prev = { full: 0, empty: 0 };
-  return Object.keys(product.days).sort().map(date => {
-    const entry = product.days[date];
+// Typed movements (entry/exit) of one product, grouped by date: { date: { delta, list } }
+function moveAdjustments(company, productId) {
+  const adj = {};
+  company.moves.forEach(m => {
+    if (m.productId !== productId || !m.direction || !m.qty) return;
+    const day = adj[m.date] ||= { delta: {}, list: [] };
+    day.delta[m.counterId] = (day.delta[m.counterId] || 0) + (m.direction === 'in' ? m.qty : -m.qty);
+    day.list.push(m);
+  });
+  return adj;
+}
+
+const dayDelta = (company, product, date) => (moveAdjustments(company, product.id)[date] || { delta: {} }).delta;
+
+// Ordered day list (stored days + dates that only have movements); opening defaults to the previous closing
+function timeline(company, product) {
+  const adj = moveAdjustments(company, product.id);
+  const dates = [...new Set([...Object.keys(product.days), ...Object.keys(adj)])].sort();
+  let prev = {};
+  return dates.map(date => {
+    const stored = product.days[date];
+    const entry = stored || { open: null, values: {} };
+    const moves = adj[date] || { delta: {}, list: [] };
     const open = entry.open || prev;
-    const close = calcClose(open, entry);
+    const close = calcClose(company, open, entry.values, moves.delta);
     prev = close;
-    return { date, entry, open, close };
+    return { date, entry, stored: !!stored, open, close, moves: moves.list };
   });
 }
 
-// Suggested opening for a date = closing of the latest earlier day
-function autoOpening(product, date) {
-  const rows = timeline(product).filter(r => r.date < date);
-  return rows.length ? rows[rows.length - 1].close : { full: 0, empty: 0 };
+// Closing of the latest day before the given date (null when there is none)
+function priorClose(company, product, date) {
+  const rows = timeline(company, product).filter(r => r.date < date);
+  return rows.length ? rows[rows.length - 1].close : null;
 }
 
 /* ========== Sales metrics ========== */
-// Sums sold/noReturn per date for one product (or the whole company when productId is empty)
+// Per date: sum of "metric" entry types, plus totals of every entry type
 function salesByDate(company, productId) {
+  const metricIds = company.entryTypes.filter(t => t.metric).map(t => t.id);
   const map = {};
   company.products
     .filter(p => !productId || p.id === productId)
     .forEach(p => Object.entries(p.days).forEach(([date, e]) => {
-      const row = map[date] ||= { sold: 0, noReturn: 0 };
-      row.sold += e.sold;
-      row.noReturn += e.noReturn;
+      const row = map[date] ||= { sold: 0, types: {} };
+      metricIds.forEach(id => { row.sold += e.values[id] || 0; });
+      Object.entries(e.values).forEach(([id, n]) => { row.types[id] = (row.types[id] || 0) + n; });
     }));
   return map;
 }
@@ -198,11 +335,11 @@ function sumRange(map, from, to) {
     .filter(([date]) => date >= from && date <= to)
     .reduce((acc, [date, r]) => {
       acc.sold += r.sold;
-      acc.noReturn += r.noReturn;
       acc.days += 1;
+      Object.entries(r.types).forEach(([id, n]) => { acc.types[id] = (acc.types[id] || 0) + n; });
       if (r.sold > acc.best.sold) acc.best = { date, sold: r.sold };
       return acc;
-    }, { sold: 0, noReturn: 0, days: 0, best: { date: null, sold: 0 } });
+    }, { sold: 0, days: 0, types: {}, best: { date: null, sold: 0 } });
 }
 
 // Current period vs. the equally long period right before it
@@ -252,7 +389,7 @@ function monthlyRows(map) {
 /* ========== Persistence ========== */
 async function commit() {
   render();
-  await Store.save(state);
+  await Store.set('state', state);
 }
 
 /* ========== Dialog helpers ========== */
@@ -270,7 +407,7 @@ function openDialog(html, onSubmit) {
 const field = (label, name, value = '', attrs = '') =>
   `<label>${label}<input name="${name}" value="${esc(value)}" ${attrs}></label>`;
 const numField = (label, name, value = 0) =>
-  field(label, name, value, 'type="number" inputmode="numeric" min="0"');
+  field(esc(label), name, value, 'type="number" inputmode="numeric" min="0"');
 const dialogButtons = () => `
   <div class="btns">
     <button type="button" data-close>Cancelar</button>
@@ -288,85 +425,249 @@ function askName(title, value, onOk) {
   );
 }
 
+// Editor over a draft object: add/remove buttons (data-cfg) re-render without losing typed text
+function openDraftDialog({ draft, view, sync, ops, onSave }) {
+  const paint = () => {
+    const scroll = $dlg.scrollTop;
+    $dlg.innerHTML = `<form>${view(draft)}${dialogButtons()}</form>`;
+    $dlg.scrollTop = scroll;
+    const form = $dlg.querySelector('form');
+    form.onclick = e => {
+      const btn = e.target.closest('[data-cfg]');
+      if (!btn) return;
+      sync(draft, form);
+      ops[btn.dataset.cfg](draft, Number(btn.dataset.i));
+      paint();
+    };
+    form.onsubmit = e => {
+      e.preventDefault();
+      sync(draft, form);
+      onSave(draft);
+      $dlg.close();
+    };
+  };
+  paint();
+  if (!$dlg.open) $dlg.showModal();
+}
+
+/* ========== Company forms ========== */
+function openCompanyForm() {
+  const options = Object.entries(TEMPLATES)
+    .map(([id, t]) => `<option value="${id}">${esc(t.name)}</option>`).join('');
+  openDialog(`
+    <form>
+      <h2>Nova empresa</h2>
+      ${field('Nome', 'name', '', 'required autofocus')}
+      <label>Tipo de controle<select name="template">${options}</select></label>
+      ${dialogButtons()}
+    </form>`, fd => {
+      const name = fd.get('name').trim();
+      if (!name) return false;
+      const template = fd.get('template');
+      const company = {
+        id: uid(), name, template, ...cloneConfig(TEMPLATES[template]),
+        details: [], products: [], moves: []
+      };
+      state.companies.push(company);
+      commit();
+      // Custom companies go straight to the editor (deferred: the dialog closes right after this callback)
+      if (template === 'custom') setTimeout(() => openConfigEditor(company), 0);
+    });
+}
+
+/* ========== Config editor (counters + entry types) ========== */
+const EFFECT_OPTIONS = [[1, 'Soma'], [-1, 'Subtrai'], [0, 'Não altera']];
+const effectSelect = (name, current) => `
+  <select name="${name}">
+    ${EFFECT_OPTIONS.map(([v, t]) => `<option value="${v}" ${v === current ? 'selected' : ''}>${t}</option>`).join('')}
+  </select>`;
+
+const configView = d => `
+  <h2>Controle de estoque</h2>
+  <strong>Contadores</strong>
+  ${d.counters.map((c, i) => `
+    <div class="row">
+      <input name="c${i}" value="${esc(c.name)}" placeholder="Nome do contador" required>
+      <button type="button" class="danger" data-cfg="del-counter" data-i="${i}">×</button>
+    </div>`).join('')}
+  <button type="button" data-cfg="add-counter">+ Contador</button>
+  <label class="check"><input type="checkbox" name="showTotal" ${d.showTotal ? 'checked' : ''}> Mostrar total (soma dos contadores)</label>
+  <strong>Lançamentos do dia</strong>
+  ${d.entryTypes.map((t, i) => `
+    <div class="card">
+      <div class="row">
+        <input name="t${i}" value="${esc(t.name)}" placeholder="Nome do lançamento" required>
+        <button type="button" class="danger" data-cfg="del-type" data-i="${i}">×</button>
+      </div>
+      ${d.counters.map((c, j) =>
+        `<label>${esc(c.name || 'Contador')}${effectSelect(`e${i}_${j}`, t.effects[c.id] || 0)}</label>`).join('')}
+      <label class="check"><input type="checkbox" name="m${i}" ${t.metric ? 'checked' : ''}> Conta como venda nas métricas</label>
+    </div>`).join('')}
+  <button type="button" data-cfg="add-type">+ Lançamento</button>`;
+
+function syncConfig(draft, form) {
+  const fd = new FormData(form);
+  draft.showTotal = fd.get('showTotal') === 'on';
+  draft.counters.forEach((c, i) => { c.name = (fd.get('c' + i) || '').trim(); });
+  draft.entryTypes.forEach((t, i) => {
+    t.name = (fd.get('t' + i) || '').trim();
+    t.metric = fd.get('m' + i) === 'on';
+    t.effects = {};
+    draft.counters.forEach((c, j) => {
+      const n = parseInt(fd.get(`e${i}_${j}`), 10) || 0;
+      if (n) t.effects[c.id] = n;
+    });
+  });
+}
+
+const CONFIG_OPS = {
+  'add-counter': d => d.counters.push({ id: uid(), name: '' }),
+  'del-counter': (d, i) => {
+    if (d.counters.length < 2) return;
+    const [removed] = d.counters.splice(i, 1);
+    d.entryTypes.forEach(t => { delete t.effects[removed.id]; });
+  },
+  'add-type': d => d.entryTypes.push({ id: uid(), name: '', effects: {}, metric: false }),
+  'del-type': (d, i) => { if (d.entryTypes.length > 1) d.entryTypes.splice(i, 1); }
+};
+
+function openConfigEditor(company) {
+  openDraftDialog({
+    draft: cloneConfig(company),
+    view: configView,
+    sync: syncConfig,
+    ops: CONFIG_OPS,
+    onSave: draft => { Object.assign(company, draft); commit(); }
+  });
+}
+
+/* ========== Company details editor (CNPJ and any other label/value) ========== */
+const detailsView = d => `
+  <h2>Dados da empresa</h2>
+  ${d.map((item, i) => `
+    <div class="card">
+      <div class="row">
+        <input name="l${i}" value="${esc(item.label)}" list="detail-labels" placeholder="Nome (ex.: CNPJ)">
+        <button type="button" class="danger" data-cfg="del" data-i="${i}">×</button>
+      </div>
+      <input name="v${i}" value="${esc(item.value)}" placeholder="Valor">
+    </div>`).join('')}
+  <datalist id="detail-labels">${DETAIL_SUGGESTIONS.map(s => `<option value="${s}">`).join('')}</datalist>
+  <button type="button" data-cfg="add">+ Dado</button>`;
+
+function syncDetails(draft, form) {
+  const fd = new FormData(form);
+  draft.forEach((item, i) => {
+    item.label = (fd.get('l' + i) || '').trim();
+    item.value = (fd.get('v' + i) || '').trim();
+  });
+}
+
+function openDetailsEditor(company) {
+  const draft = company.details.length
+    ? JSON.parse(JSON.stringify(company.details))
+    : [{ id: uid(), label: 'CNPJ', value: '' }];
+  openDraftDialog({
+    draft,
+    view: detailsView,
+    sync: syncDetails,
+    ops: {
+      add: d => d.push({ id: uid(), label: '', value: '' }),
+      del: (d, i) => d.splice(i, 1)
+    },
+    onSave: d => {
+      company.details = d
+        .filter(item => item.label || item.value)
+        .map(item => ({ ...item, label: item.label || 'Dado' }));
+      commit();
+    }
+  });
+}
+
 /* ========== Day form ========== */
-function readDay(fd) {
-  const sold = num(fd.get('sold'));
-  return {
-    open: { full: num(fd.get('openFull')), empty: num(fd.get('openEmpty')) },
-    sold,
-    noReturn: Math.min(num(fd.get('noReturn')), sold), // cannot exceed total sold
-    droppedFull: num(fd.get('droppedFull')),
-    pickedEmpty: num(fd.get('pickedEmpty'))
-  };
+function readDay(company, fd) {
+  const open = {};
+  const values = {};
+  company.counters.forEach(c => { open[c.id] = num(fd.get('open_' + c.id)); });
+  company.entryTypes.forEach(t => { values[t.id] = num(fd.get('val_' + t.id)); });
+  return { open, values };
 }
 
-function updatePreview(form) {
-  const d = readDay(new FormData(form));
-  const c = calcClose(d.open, d);
+function updatePreview(form, company, product) {
+  const d = readDay(company, new FormData(form));
+  const delta = dayDelta(company, product, form.elements.date.value);
+  const close = calcClose(company, d.open, d.values, delta);
+  const parts = company.counters.map(c => `${c.name} ${close[c.id]}`);
+  if (company.showTotal) parts.push(`Total ${sumCounters(company, close)}`);
   const box = form.querySelector('#preview');
-  box.textContent = `Fechamento: ${c.full} cheios · ${c.empty} vazios`;
-  box.classList.toggle('neg', c.full < 0 || c.empty < 0);
+  box.textContent = 'Fechamento: ' + parts.join(' · ');
+  box.classList.toggle('neg', Object.values(close).some(v => v < 0));
 }
 
-function fillDayForm(form, product, date) {
+function fillDayForm(form, company, product, date) {
   const saved = product.days[date];
-  const e = saved || { sold: 0, noReturn: 0, droppedFull: 0, pickedEmpty: 0 };
-  const open = (saved && saved.open) || autoOpening(product, date);
-  const values = {
-    openFull: open.full, openEmpty: open.empty, sold: e.sold,
-    noReturn: e.noReturn, droppedFull: e.droppedFull, pickedEmpty: e.pickedEmpty
-  };
-  Object.entries(values).forEach(([k, v]) => { form.elements[k].value = v; });
-  updatePreview(form);
+  const open = (saved && saved.open) || priorClose(company, product, date) || {};
+  const values = (saved && saved.values) || {};
+  company.counters.forEach(c => { form.elements['open_' + c.id].value = open[c.id] || 0; });
+  company.entryTypes.forEach(t => { form.elements['val_' + t.id].value = values[t.id] || 0; });
+  updatePreview(form, company, product);
 }
 
-function saveDay(product, fd) {
+function saveDay(company, product, fd) {
   const date = fd.get('date');
   if (!date) return false;
-  const d = readDay(fd);
-  const auto = autoOpening(product, date);
-  const hasPrev = Object.keys(product.days).some(k => k < date);
-  const sameAsAuto = d.open.full === auto.full && d.open.empty === auto.empty;
+  const d = readDay(company, fd);
+  const prior = priorClose(company, product, date);
+  const sameAsPrior = prior && company.counters.every(c => d.open[c.id] === (prior[c.id] || 0));
   // null opening = follow the previous closing automatically
-  product.days[date] = { ...d, open: hasPrev && sameAsAuto ? null : d.open };
+  product.days[date] = { values: d.values, open: sameAsPrior ? null : d.open };
   commit();
 }
 
 function openDayForm(date = today()) {
+  const company = currentCompany();
   const product = currentProduct();
   const form = openDialog(`
     <form>
       <h2>Dia de estoque</h2>
       ${field('Data', 'date', date, 'type="date" required')}
-      <div class="grid2">${numField('Abertura cheios', 'openFull')}${numField('Abertura vazios', 'openEmpty')}</div>
-      ${numField('Total vendido', 'sold')}
-      ${numField('Vendas sem retorno de vazio', 'noReturn')}
-      <div class="grid2">${numField('Cheios deixados', 'droppedFull')}${numField('Vazios levados', 'pickedEmpty')}</div>
+      <div class="grid2">${company.counters.map(c => numField(`Abertura · ${c.name}`, 'open_' + c.id)).join('')}</div>
+      ${company.entryTypes.map(t => numField(t.name, 'val_' + t.id)).join('')}
       <div class="card preview" id="preview"></div>
       ${dialogButtons()}
-    </form>`, fd => saveDay(product, fd));
+    </form>`, fd => saveDay(company, product, fd));
 
-  form.elements.date.addEventListener('change', () => fillDayForm(form, product, form.elements.date.value));
-  form.addEventListener('input', () => updatePreview(form));
-  fillDayForm(form, product, date);
+  form.elements.date.addEventListener('change', () => fillDayForm(form, company, product, form.elements.date.value));
+  form.addEventListener('input', () => updatePreview(form, company, product));
+  fillDayForm(form, company, product, date);
 }
 
 /* ========== Movement form ========== */
 function openMoveForm() {
   const company = currentCompany();
-  const options = '<option value="">— Geral —</option>' +
+  const products = '<option value="">— Geral (só anotação) —</option>' +
     company.products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  const counters = company.counters.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
   openDialog(`
     <form>
       <h2>Nova movimentação</h2>
       ${field('Data', 'date', today(), 'type="date" required')}
-      <label>Produto<select name="productId">${options}</select></label>
-      <label>Anotação<textarea name="text" rows="4" required></textarea></label>
+      <label>Produto<select name="productId">${products}</select></label>
+      <div class="grid2">
+        <label>Tipo<select name="direction"><option value="in">Entrada</option><option value="out">Saída</option></select></label>
+        <label>Contador<select name="counterId">${counters}</select></label>
+      </div>
+      ${numField('Quantidade', 'qty')}
+      <label>Anotação<textarea name="text" rows="3"></textarea></label>
+      <span class="muted">Com produto e quantidade, a movimentação altera o estoque do dia.</span>
       ${dialogButtons()}
     </form>`, fd => {
+      const qty = num(fd.get('qty'));
       const text = fd.get('text').trim();
-      if (!text) return false;
-      company.moves.push({ id: uid(), date: fd.get('date'), productId: fd.get('productId') || null, text });
+      if (!qty && !text) return false;
+      const move = { id: uid(), date: fd.get('date'), productId: fd.get('productId') || null, text };
+      if (qty) Object.assign(move, { direction: fd.get('direction'), counterId: fd.get('counterId'), qty });
+      company.moves.push(move);
       commit();
     });
 }
@@ -388,9 +689,9 @@ function importBackup() {
   input.onchange = async () => {
     try {
       const data = JSON.parse(await input.files[0].text());
-      if (!Array.isArray(data.companies)) throw new Error('invalid');
+      if (!Array.isArray(data.companies) || (data.version || 1) > CURRENT_VERSION) throw new Error('invalid');
       if (!confirm('Substituir todos os dados atuais pelo backup?')) return;
-      state = data;
+      state = migrate(data); // accepts any older backup version
       nav.screen = 'companies';
       await commit();
     } catch {
@@ -436,7 +737,7 @@ function monthlyTable(rows) {
   const body = rows.map(r => `
     <tr><td>${r.key.split('-').reverse().join('/')}</td><td>${r.sold}</td><td>${fmtNum(r.avg)}</td><td>${deltaTag(r.growth)}</td></tr>`).join('');
   return `<table>
-    <tr><th>Mês</th><th>Vendidos</th><th>Média/dia</th><th>Var. média</th></tr>${body}</table>`;
+    <tr><th>Mês</th><th>Total</th><th>Média/dia</th><th>Var. média</th></tr>${body}</table>`;
 }
 
 /* ========== Views ========== */
@@ -457,13 +758,33 @@ function companiesView() {
   };
 }
 
+function detailsCard(company) {
+  const items = company.details.filter(d => d.value)
+    .map(d => `<div class="kv"><span class="muted">${esc(d.label)}</span><span>${esc(d.value)}</span></div>`).join('')
+    || '<span class="muted">Nenhum dado cadastrado.</span>';
+  return `
+    <div class="card">
+      <div class="row">
+        <strong>Dados da empresa</strong>
+        <span class="btns">
+          <button data-action="toggle-details">${nav.detailsOpen ? 'Ocultar' : 'Ver'}</button>
+          <button data-action="edit-details">Editar</button>
+        </span>
+      </div>
+      ${nav.detailsOpen ? items : ''}
+    </div>`;
+}
+
 function productsTab(company) {
   const items = company.products.map(p => {
-    const rows = timeline(p);
+    const rows = timeline(company, p);
     const last = rows[rows.length - 1];
-    const info = last
-      ? `${fmtDate(last.date)} · Cheios ${last.close.full} · Vazios ${last.close.empty}`
-      : 'Sem lançamentos';
+    let info = 'Sem lançamentos';
+    if (last) {
+      const parts = company.counters.map(c => `${esc(c.name)} ${last.close[c.id] || 0}`);
+      if (company.showTotal) parts.push(`Total ${sumCounters(company, last.close)}`);
+      info = `${fmtDate(last.date)} · ${parts.join(' · ')}`;
+    }
     return `
       <button class="card" data-action="open-product" data-id="${p.id}">
         <strong>${esc(p.name)}</strong>
@@ -473,54 +794,77 @@ function productsTab(company) {
   return `${items}<button class="primary" data-action="add-product">+ Produto</button>`;
 }
 
+// Entries/exits per counter for the filtered movements
+function moveSummary(company, list) {
+  const typed = list.filter(m => m.direction && m.qty);
+  if (!typed.length) return '';
+  const row = (label, dir) => `<tr><td>${label}</td>${company.counters.map(c => `<td>${
+    typed.filter(m => m.direction === dir && m.counterId === c.id).reduce((s, m) => s + m.qty, 0)}</td>`).join('')}</tr>`;
+  return `
+    <div class="card">
+      <strong>Resumo do filtro</strong>
+      <table>
+        <tr><th></th>${company.counters.map(c => `<th>${esc(c.name)}</th>`).join('')}</tr>
+        ${row('Entradas', 'in')}${row('Saídas', 'out')}
+      </table>
+    </div>`;
+}
+
 function movesTab(company) {
   const nameOf = id => (company.products.find(p => p.id === id) || {}).name;
   const list = [...company.moves].reverse()
     .filter(m => (!nav.from || m.date >= nav.from) && (!nav.to || m.date <= nav.to))
-    .sort((a, b) => b.date.localeCompare(a.date))
-    .map(m => `
-      <div class="card">
-        <div class="row">
-          <strong>${fmtDate(m.date)}${m.productId && nameOf(m.productId) ? ' · ' + esc(nameOf(m.productId)) : ''}</strong>
-          <button class="danger" data-action="delete-move" data-id="${m.id}">×</button>
-        </div>
-        <span>${esc(m.text).replace(/\n/g, '<br>')}</span>
-      </div>`).join('') || '<p class="muted">Nenhuma movimentação.</p>';
+    .sort((a, b) => b.date.localeCompare(a.date));
+  const cards = list.map(m => `
+    <div class="card">
+      <div class="row">
+        <strong>${fmtDate(m.date)}${m.productId && nameOf(m.productId) ? ' · ' + esc(nameOf(m.productId)) : ''}</strong>
+        <button class="danger" data-action="delete-move" data-id="${m.id}">×</button>
+      </div>
+      ${m.direction ? `<span class="${m.direction === 'in' ? 'up' : 'down'}">${m.direction === 'in' ? 'Entrada' : 'Saída'} · ${esc(counterName(company, m.counterId))} · ${m.qty}</span>` : ''}
+      ${m.text ? `<span>${esc(m.text).replace(/\n/g, '<br>')}</span>` : ''}
+    </div>`).join('') || '<p class="muted">Nenhuma movimentação.</p>';
   return `
     <div class="grid2">
       <label>De<input type="date" data-filter="from" value="${nav.from}"></label>
       <label>Até<input type="date" data-filter="to" value="${nav.to}"></label>
     </div>
-    ${list}
+    ${moveSummary(company, list)}
+    ${cards}
     <button class="primary" data-action="add-move">+ Movimentação</button>`;
 }
 
 function metricsTab(company) {
   const period = Number(nav.period);
-  const m = computeMetrics(company, nav.metricProduct, period);
+  const metricTypes = company.entryTypes.filter(t => t.metric);
   const filters = `
     <div class="grid2">
       ${selectFilter('Produto', 'metricProduct',
         [['', 'Todos'], ...company.products.map(p => [p.id, p.name])], nav.metricProduct)}
       ${selectFilter('Período', 'period', [7, 30, 90].map(n => [n, `Últimos ${n} dias`]), period)}
     </div>`;
-  if (!Object.keys(m.map).length) return `${filters}<p class="muted">Sem vendas lançadas.</p>`;
+  if (!metricTypes.length) {
+    return `${filters}<p class="muted">Nenhum lançamento marcado como venda. Use "Configurar".</p>`;
+  }
+  const m = computeMetrics(company, nav.metricProduct, period);
+  if (!Object.keys(m.map).length) return `${filters}<p class="muted">Sem lançamentos.</p>`;
 
   const { cur, prev } = m;
-  const noReturnPct = cur.sold ? (cur.noReturn / cur.sold) * 100 : 0;
+  const label = metricTypes.map(t => esc(t.name)).join(' + ');
   const stats = [
-    stat('Vendidos', cur.sold, `${deltaTag(growth(cur.sold, prev.sold))} <span class="muted">vs. anterior</span>`),
+    stat(label, cur.sold, `${deltaTag(growth(cur.sold, prev.sold))} <span class="muted">vs. anterior (${prev.sold})</span>`),
     stat('Média por dia lançado', fmtNum(m.avg),
-      `${deltaTag(growth(m.avg, m.prevAvg))} <span class="muted">vs. anterior</span>`),
+      `${deltaTag(growth(m.avg, m.prevAvg))} <span class="muted">vs. anterior (${fmtNum(m.prevAvg)})</span>`),
     stat('Melhor dia', cur.best.sold, `<span class="muted">${cur.best.date ? fmtDate(cur.best.date) : '—'}</span>`),
-    stat('Sem retorno de vazio', cur.noReturn, `<span class="muted">${fmtNum(noReturnPct)}% das vendas</span>`),
-    stat('Dias lançados', `${cur.days}/${period}`),
-    stat('Período anterior', prev.sold, `<span class="muted">${prev.days} dia(s) lançados</span>`)
+    stat('Dias lançados', `${cur.days}/${period}`, `<span class="muted">anterior: ${prev.days}</span>`)
   ].join('');
+  const totals = company.entryTypes
+    .map(t => `<tr><td>${esc(t.name)}</td><td>${cur.types[t.id] || 0}</td></tr>`).join('');
 
   return `${filters}
     <div class="grid2">${stats}</div>
-    <div class="card"><strong>Vendas por dia</strong>${dailyBars(m.map, m.start, m.end)}</div>
+    <div class="card"><strong>Totais no período</strong><table>${totals}</table></div>
+    <div class="card"><strong>Por dia</strong>${dailyBars(m.map, m.start, m.end)}</div>
     <div class="card"><strong>Média por dia da semana</strong>${weekdayBars(weekdayAverages(m.map, m.start, m.end))}</div>
     <div class="card"><strong>Evolução mensal</strong>${monthlyTable(monthlyRows(m.map))}</div>`;
 }
@@ -539,41 +883,60 @@ function companyView() {
   return {
     title: c.name, back: true,
     html: `
+      ${detailsCard(c)}
       <div class="tabs">${tabs}</div>
       ${body}
       <div class="btns">
+        <button data-action="config-company">Configurar</button>
         <button data-action="rename-company">Renomear</button>
-        <button class="danger" data-action="delete-company">Excluir empresa</button>
-      </div>`
+      </div>
+      <button class="danger" data-action="delete-company">Excluir empresa</button>`
   };
 }
 
-function dayCard(r) {
-  const { entry: e, open, close } = r;
+function dayCard(company, r) {
+  const cols = company.counters;
+  const showTotal = company.showTotal;
+  const head = cols.map(c => `<th>${esc(c.name)}</th>`).join('') + (showTotal ? '<th>Total</th>' : '');
+  const cells = obj => cols.map(c => `<td>${obj[c.id] || 0}</td>`).join('') +
+    (showTotal ? `<td>${sumCounters(company, obj)}</td>` : '');
+  const deltaCell = d => `<td>${d ? (d > 0 ? '+' : '−') + Math.abs(d) : ''}</td>`;
+  const deltaRow = (label, effect) => `<tr><td>${label}</td>${cols.map(c => deltaCell(effect[c.id] || 0)).join('')}${
+    showTotal ? deltaCell(sumCounters(company, effect)) : ''}</tr>`;
+
+  const entryRows = company.entryTypes
+    .filter(t => (r.entry.values[t.id] || 0) > 0)
+    .map(t => {
+      const q = r.entry.values[t.id];
+      return deltaRow(`${esc(t.name)} (${q})`, Object.fromEntries(cols.map(c => [c.id, (t.effects[c.id] || 0) * q])));
+    }).join('');
+  const moveRows = r.moves.map(m => deltaRow(
+    `${m.direction === 'in' ? 'Entrada' : 'Saída'} (${m.qty})`,
+    { [m.counterId]: m.direction === 'in' ? m.qty : -m.qty }
+  )).join('');
+
   return `
     <div class="card">
       <div class="row">
         <strong>${fmtDate(r.date)}</strong>
         <span class="btns">
           <button data-action="edit-day" data-date="${r.date}">Editar</button>
-          <button class="danger" data-action="delete-day" data-date="${r.date}">×</button>
+          ${r.stored ? `<button class="danger" data-action="delete-day" data-date="${r.date}">×</button>` : ''}
         </span>
       </div>
       <table>
-        <tr><th></th><th>Cheios</th><th>Vazios</th></tr>
-        <tr><td>Abertura</td><td>${open.full}</td><td>${open.empty}</td></tr>
-        <tr><td>Transporte</td><td>+${e.droppedFull}</td><td>−${e.pickedEmpty}</td></tr>
-        <tr><td>Vendidos</td><td>−${e.sold}</td><td>+${e.sold - e.noReturn}</td></tr>
-        <tr class="total"><td>Fechamento</td><td>${close.full}</td><td>${close.empty}</td></tr>
+        <tr><th></th>${head}</tr>
+        <tr><td>Abertura</td>${cells(r.open)}</tr>
+        ${entryRows}${moveRows}
+        <tr class="total"><td>Fechamento</td>${cells(r.close)}</tr>
       </table>
-      ${e.noReturn ? `<span class="muted">${e.noReturn} venda(s) sem retorno de vazio</span>` : ''}
     </div>`;
 }
 
 function productView() {
   const c = currentCompany();
   const p = currentProduct();
-  const days = timeline(p).reverse().map(dayCard).join('') || '<p class="muted">Nenhum dia lançado.</p>';
+  const days = timeline(c, p).reverse().map(r => dayCard(c, r)).join('') || '<p class="muted">Nenhum dia lançado.</p>';
   return {
     title: `${c.name} · ${p.name}`, back: true,
     html: `
@@ -601,18 +964,19 @@ const actions = {
     render();
   },
   'open-company'(d) {
-    Object.assign(nav, { screen: 'company', cid: d.id, tab: 'products', from: '', to: '', metricProduct: '', period: 30 });
+    Object.assign(nav, {
+      screen: 'company', cid: d.id, tab: 'products', detailsOpen: false,
+      from: '', to: '', metricProduct: '', period: 30
+    });
     render();
   },
   'open-product'(d) { Object.assign(nav, { screen: 'product', pid: d.id }); render(); },
   tab(d) { nav.tab = d.tab; render(); },
+  'toggle-details'() { nav.detailsOpen = !nav.detailsOpen; render(); },
+  'edit-details': () => openDetailsEditor(currentCompany()),
 
-  'add-company'() {
-    askName('Nova empresa', '', name => {
-      state.companies.push({ id: uid(), name, products: [], moves: [] });
-      commit();
-    });
-  },
+  'add-company': openCompanyForm,
+  'config-company': () => openConfigEditor(currentCompany()),
   'rename-company'() {
     const c = currentCompany();
     askName('Renomear empresa', c.name, name => { c.name = name; commit(); });
@@ -682,7 +1046,17 @@ $app.addEventListener('change', e => {
 
 /* ========== Init ========== */
 (async function init() {
-  state = (await Store.load()) || { companies: [] };
+  const raw = await Store.get('state');
+  if (raw) {
+    const version = raw.version || 1;
+    if (version < CURRENT_VERSION) {
+      await Store.set(`legacy-v${version}`, raw); // untouched copy of the pre-migration data
+      state = migrate(raw);
+      await Store.set('state', state);
+    } else {
+      state = raw;
+    }
+  }
   render();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
