@@ -2,9 +2,10 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#0f766e">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="INVENTORY">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
@@ -22,11 +23,13 @@
   body { display: flex; flex-direction: column; height: 100vh; height: 100dvh;
          font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--ink);
          touch-action: manipulation; }
-  header { flex: none; display: flex; align-items: center; gap: 8px;
-           padding: 12px 16px; background: var(--brand); color: #fff; }
+  /* Header grows under the translucent status bar (safe-area inset), so no blur band appears */
+  header { flex: none; display: flex; align-items: center; gap: 8px; background: var(--brand); color: #fff;
+           padding: calc(12px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) 12px calc(16px + env(safe-area-inset-left)); }
   header h1 { font-size: 1.1rem; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   main { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: none; -webkit-overflow-scrolling: touch; }
-  #app { max-width: 640px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  #app { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px;
+         padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
 
   button { font: inherit; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px;
            background: #fff; color: var(--ink); cursor: pointer; }
@@ -45,16 +48,17 @@
   .muted { color: var(--muted); font-size: .9rem; }
   .up { color: var(--ok); font-weight: 600; }
   .down { color: var(--danger); font-weight: 600; }
-  .tabs { display: flex; gap: 6px; }
-  .tabs button { flex: 1; padding: 10px 4px; font-size: .9rem; }
+  .tabs { display: flex; gap: 6px; overflow-x: auto; }
+  .tabs button { flex: 1 0 auto; white-space: nowrap; padding: 10px 8px; font-size: .85rem; }
   .tabs .on { background: var(--brand); color: #fff; border-color: var(--brand); }
 
   table { width: 100%; border-collapse: collapse; font-size: .95rem; }
+  table.tight { font-size: .8rem; }
   th, td { padding: 4px 0 4px 8px; text-align: right; }
   th:first-child, td:first-child { text-align: left; padding-left: 0; }
   .total td { font-weight: 700; border-top: 1px solid var(--line); }
 
-  .stat strong { font-size: 1.4rem; }
+  .stat strong { font-size: 1.3rem; }
   .bars { display: flex; align-items: flex-end; gap: 1px; height: 90px; }
   .bars i { flex: 1; background: var(--brand); min-height: 1px; border-radius: 2px 2px 0 0; }
   .wk { display: flex; align-items: flex-end; gap: 6px; height: 130px; }
@@ -62,6 +66,9 @@
             justify-content: flex-end; gap: 2px; font-size: .8rem; }
   .wk i { width: 70%; background: var(--brand); min-height: 1px; border-radius: 3px 3px 0 0; }
   .wk b { font-weight: 400; color: var(--muted); }
+  .hbar { background: var(--line); border-radius: 6px; height: 8px; overflow: hidden; }
+  .hbar i { display: block; height: 100%; background: var(--brand); }
+  .hbar i.neg { background: var(--danger); }
 
   dialog { border: 0; border-radius: 14px; padding: 16px; width: min(92vw, 420px);
            max-height: 90vh; overflow-x: hidden; overflow-y: auto; }
@@ -124,7 +131,7 @@ const Store = {
 
 /* ========== Templates ========== */
 // effects: counterId -> +1 (adds) / -1 (subtracts) per unit entered
-// metric: true => counts as "sales" in the metrics tab
+// metric: true => counts as "sales" (units sold) in metrics and finance
 // showTotal: true => shows the sum of all counters
 const TEMPLATES = {
   gas: {
@@ -185,7 +192,7 @@ const cloneConfig = src => JSON.parse(JSON.stringify({
 }));
 
 /* ========== Data migrations and repair ========== */
-const CURRENT_VERSION = 3;
+const CURRENT_VERSION = 4;
 
 // Legacy (v1) day with fixed gas fields -> generic day, same ids as the Gas template
 const legacyDay = e => ({
@@ -218,6 +225,18 @@ const MIGRATIONS = [
       showTotal: c.showTotal ?? !!(TEMPLATES[c.template] || {}).showTotal,
       details: c.details || []
     }))
+  }),
+  // v3 -> v4: central cost catalog, prices per product, receipts and expenses per company
+  data => ({
+    ...data,
+    version: 4,
+    catalog: data.catalog || [],
+    companies: data.companies.map(c => ({
+      ...c,
+      receipts: c.receipts || [],
+      expenses: c.expenses || [],
+      products: c.products.map(p => ({ ...p, catalogId: p.catalogId ?? null, prices: p.prices || [] }))
+    }))
   })
 ];
 
@@ -239,14 +258,15 @@ function normalizeCompany(c) {
   fix(!Array.isArray(c.counters) || !Array.isArray(c.entryTypes),
     () => Object.assign(c, { template: c.template || 'gas' }, cloneConfig(TEMPLATES.gas)));
   fix(!c.id, () => { c.id = uid(); });
-  fix(!Array.isArray(c.moves), () => { c.moves = []; });
-  fix(!Array.isArray(c.details), () => { c.details = []; });
-  fix(!Array.isArray(c.products), () => { c.products = []; });
+  ['moves', 'details', 'products', 'receipts', 'expenses'].forEach(key =>
+    fix(!Array.isArray(c[key]), () => { c[key] = []; }));
   fix(typeof c.showTotal !== 'boolean', () => { c.showTotal = !!(TEMPLATES[c.template] || {}).showTotal; });
   c.entryTypes.forEach(t => fix(!t.effects, () => { t.effects = {}; }));
 
   c.products.forEach(p => {
     fix(!p.id, () => { p.id = uid(); });
+    fix(!Array.isArray(p.prices), () => { p.prices = []; });
+    fix(p.catalogId === undefined, () => { p.catalogId = null; });
     fix(!p.days || typeof p.days !== 'object', () => { p.days = {}; });
     Object.entries(p.days).forEach(([date, e]) => {
       fix(!e || !e.values, () => { p.days[date] = legacyDay(e || {}); });
@@ -257,18 +277,26 @@ function normalizeCompany(c) {
 
 function normalizeState(data) {
   let changed = false;
+  if (!Array.isArray(data.catalog)) { data.catalog = []; changed = true; }
+  data.catalog.forEach(item => {
+    if (!Array.isArray(item.costs)) { item.costs = []; changed = true; }
+  });
   data.companies.forEach(c => { if (normalizeCompany(c)) changed = true; });
   return changed;
 }
 
 /* ========== State and navigation ========== */
-// company: { counters[], entryTypes[], showTotal, details[], products[{ days{ date: { open, values } } }], moves[] }
+// state: { version, catalog[{ id, name, costs[{ id, from, components[{ id, name, value }] }] }], companies[] }
+// company: { counters[], entryTypes[], showTotal, details[], receipts[], expenses[], moves[],
+//            products[{ catalogId, prices[{ id, from, value }], days{ date: { open, values } } }] }
+// receipt: { id, date, method, value, note }   expense: { id, date, category, value, note }
 // move: { id, date, productId, text, direction?: 'in'|'out', counterId?, qty? }
-let state = { version: CURRENT_VERSION, companies: [] };
+let state = { version: CURRENT_VERSION, catalog: [], companies: [] };
 const nav = {
-  screen: 'companies', cid: null, pid: null, tab: 'products', detailsOpen: false,
+  screen: 'companies', cid: null, pid: null, catId: null, tab: 'products', detailsOpen: false,
   from: '', to: '',               // movements date filter
-  metricProduct: '', period: 30   // metrics filters
+  metricProduct: '', period: 30,  // metrics filters
+  finPeriod: '30', cmpSort: 'profit' // finance / comparison filters
 };
 
 const $top = document.getElementById('top');
@@ -279,14 +307,28 @@ const $dlg = document.getElementById('dlg');
 /* ========== Utilities ========== */
 const WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 const DETAIL_SUGGESTIONS = ['CNPJ', 'Inscrição estadual', 'Telefone', 'E-mail', 'Endereço', 'Cidade', 'Responsável'];
+const PAYMENT_METHODS = ['Dinheiro', 'Pix', 'Cartão', 'Fiado'];
+const EXPENSE_CATEGORIES = ['Manutenção', 'Combustível', 'Salário', 'Impostos', 'Outros'];
+const COST_SUGGESTIONS = ['Compra', 'Frete', 'Motorista', 'Caminhão', 'Manutenção', 'Combustível'];
 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const num = v => Math.max(0, parseInt(v, 10) || 0);
 const fmtDate = iso => iso.split('-').reverse().join('/');
 const fmtNum = n => (Number.isInteger(n) ? String(n) : n.toFixed(1).replace('.', ','));
 const fmtPct = g => (g === null ? '—' : `${g > 0 ? '+' : ''}${g.toFixed(1).replace('.', ',')}%`);
+const pctPlain = g => (g === null ? '—' : `${g.toFixed(1).replace('.', ',')}%`);
+const fmtMoney = n => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const fmtDec = n => n.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const esc = s => String(s).replace(/[&<>"']/g,
   c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// "1.250,50" / "12,5" / "12.5" -> number (reais); a comma means dots are thousands separators
+const parseMoney = v => {
+  let s = String(v).trim().replace(/[^\d.,]/g, '');
+  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+  return Math.max(0, parseFloat(s) || 0);
+};
+const moneyInput = n => (n ? String(+n.toFixed(4)).replace('.', ',') : '');
 
 // Local date -> 'YYYY-MM-DD' (avoids UTC shifts)
 const toISO = date => {
@@ -308,8 +350,10 @@ const growth = (cur, prev) => (prev ? ((cur - prev) / prev) * 100 : null);
 
 const currentCompany = () => state.companies.find(c => c.id === nav.cid);
 const currentProduct = () => currentCompany().products.find(p => p.id === nav.pid);
+const currentCatalogItem = () => state.catalog.find(c => c.id === nav.catId);
 const counterName = (company, id) => (company.counters.find(c => c.id === id) || { name: '?' }).name;
 const sumCounters = (company, obj) => company.counters.reduce((s, c) => s + (obj[c.id] || 0), 0);
+const unique = list => [...new Set(list)];
 
 /* ========== Stock logic ========== */
 // Closing per counter = opening + sum(effect * quantity) + movement adjustments
@@ -359,15 +403,18 @@ function priorClose(company, product, date) {
 }
 
 /* ========== Sales metrics ========== */
-// Per date: sum of "metric" entry types, plus totals of every entry type
+// Units sold in one day entry = sum of the entry types flagged as "metric"
+const soldUnits = (company, entry) => company.entryTypes
+  .filter(t => t.metric).reduce((s, t) => s + (entry.values[t.id] || 0), 0);
+
+// Per date: units sold (metric types), plus totals of every entry type
 function salesByDate(company, productId) {
-  const metricIds = company.entryTypes.filter(t => t.metric).map(t => t.id);
   const map = {};
   company.products
     .filter(p => !productId || p.id === productId)
     .forEach(p => Object.entries(p.days).forEach(([date, e]) => {
       const row = map[date] ||= { sold: 0, types: {} };
-      metricIds.forEach(id => { row.sold += e.values[id] || 0; });
+      row.sold += soldUnits(company, e);
       Object.entries(e.values).forEach(([id, n]) => { row.types[id] = (row.types[id] || 0) + n; });
     }));
   return map;
@@ -429,6 +476,80 @@ function monthlyRows(map) {
   });
 }
 
+/* ========== Finance (prices, central costs, receipts, expenses) ========== */
+const PERIOD_OPTIONS = [['7', 'Últimos 7 dias'], ['30', 'Últimos 30 dias'], ['90', 'Últimos 90 dias'], ['month', 'Este mês']];
+const COMPARE_SORTS = [['profit', 'Lucro'], ['revenue', 'Receita'], ['units', 'Unidades vendidas'], ['margin', 'Margem']];
+
+function periodRange(period) {
+  const to = today();
+  return period === 'month'
+    ? { from: to.slice(0, 8) + '01', to }
+    : { from: addDays(to, -(Number(period) - 1)), to };
+}
+
+const sortByFrom = list => [...list].sort((a, b) => a.from.localeCompare(b.from));
+
+// Version in force at a date: the latest starting on/before it, otherwise the earliest one
+function versionAt(list, date) {
+  if (!list || !list.length) return null;
+  const sorted = sortByFrom(list);
+  return [...sorted].reverse().find(v => v.from <= date) || sorted[0];
+}
+
+const catalogItem = id => state.catalog.find(c => c.id === id);
+const costTotal = version => version.components.reduce((s, c) => s + c.value, 0);
+
+function unitCostAt(product, date) {
+  const item = catalogItem(product.catalogId);
+  const version = item && versionAt(item.costs, date);
+  return version ? costTotal(version) : null;
+}
+
+function priceAt(product, date) {
+  const version = versionAt(product.prices, date);
+  return version ? version.value : null;
+}
+
+// Result for one company in a date range: revenue = units * price, cost = units * central unit cost
+function financeFor(company, from, to) {
+  const f = {
+    units: 0, revenue: 0, cost: 0, expenses: 0, received: 0,
+    byMethod: {}, byCategory: {}, missing: new Set()
+  };
+  company.products.forEach(p => Object.entries(p.days).forEach(([date, e]) => {
+    if (date < from || date > to) return;
+    const units = soldUnits(company, e);
+    if (!units) return;
+    const price = priceAt(p, date);
+    const unitCost = unitCostAt(p, date);
+    if (price === null) f.missing.add(`${p.name}: sem preço`);
+    if (unitCost === null) f.missing.add(`${p.name}: sem custo`);
+    f.units += units;
+    f.revenue += units * (price || 0);
+    f.cost += units * (unitCost || 0);
+  }));
+  const inRange = x => x.date >= from && x.date <= to;
+  company.receipts.filter(inRange).forEach(r => {
+    f.received += r.value;
+    f.byMethod[r.method] = (f.byMethod[r.method] || 0) + r.value;
+  });
+  company.expenses.filter(inRange).forEach(x => {
+    f.expenses += x.value;
+    f.byCategory[x.category] = (f.byCategory[x.category] || 0) + x.value;
+  });
+  f.profit = f.revenue - f.cost - f.expenses;
+  f.margin = f.revenue ? (f.profit / f.revenue) * 100 : null;
+  f.toReceive = f.revenue - f.received;
+  return f;
+}
+
+function lastMonths(n) {
+  const out = [];
+  let ym = today().slice(0, 7);
+  for (let i = 0; i < n; i++) { out.push(ym); ym = prevMonth(ym); }
+  return out;
+}
+
 /* ========== Persistence ========== */
 async function commit() {
   render();
@@ -456,6 +577,10 @@ const field = (label, name, value = '', attrs = '') =>
   `<label>${label}<input name="${name}" value="${esc(value)}" ${attrs}></label>`;
 const numField = (label, name, value = 0) =>
   field(esc(label), name, value, 'type="number" inputmode="numeric" min="0"');
+const moneyField = (label, name, value = '', attrs = '') =>
+  field(label, name, value, `inputmode="decimal" ${attrs}`);
+const datalist = (id, items) =>
+  `<datalist id="${id}">${items.map(s => `<option value="${esc(s)}">`).join('')}</datalist>`;
 const dialogButtons = () => `
   <div class="btns">
     <button type="button" data-close>Cancelar</button>
@@ -473,8 +598,9 @@ function askName(title, value, onOk) {
   );
 }
 
-// Editor over a draft object: add/remove buttons (data-cfg) re-render without losing typed text
-function openDraftDialog({ draft, view, sync, ops, onSave }) {
+// Editor over a draft object: add/remove buttons (data-cfg) re-render without losing typed text.
+// `live` (optional) runs on every keystroke after the draft is synced (e.g. to refresh a total).
+function openDraftDialog({ draft, view, sync, ops, onSave, live }) {
   const paint = () => {
     const scroll = $dlg.scrollTop;
     $dlg.innerHTML = `<form>${view(draft)}${dialogButtons()}</form>`;
@@ -486,6 +612,11 @@ function openDraftDialog({ draft, view, sync, ops, onSave }) {
       sync(draft, form);
       ops[btn.dataset.cfg](draft, Number(btn.dataset.i));
       paint();
+    };
+    form.oninput = () => {
+      if (!live) return;
+      sync(draft, form);
+      live(draft, form);
     };
     form.onsubmit = e => {
       e.preventDefault();
@@ -514,7 +645,7 @@ function openCompanyForm() {
       const template = fd.get('template');
       const company = {
         id: uid(), name, template, ...cloneConfig(TEMPLATES[template]),
-        details: [], products: [], moves: []
+        details: [], receipts: [], expenses: [], products: [], moves: []
       };
       state.companies.push(company);
       commit();
@@ -549,7 +680,7 @@ const configView = d => `
       </div>
       ${d.counters.map((c, j) =>
         `<label>${esc(c.name || 'Contador')}${effectSelect(`e${i}_${j}`, t.effects[c.id] || 0)}</label>`).join('')}
-      <label class="check"><input type="checkbox" name="m${i}" ${t.metric ? 'checked' : ''}> Conta como venda nas métricas</label>
+      <label class="check"><input type="checkbox" name="m${i}" ${t.metric ? 'checked' : ''}> Conta como venda (métricas e financeiro)</label>
     </div>`).join('')}
   <button type="button" data-cfg="add-type">+ Lançamento</button>`;
 
@@ -600,7 +731,7 @@ const detailsView = d => `
       </div>
       <input name="v${i}" value="${esc(item.value)}" placeholder="Valor">
     </div>`).join('')}
-  <datalist id="detail-labels">${DETAIL_SUGGESTIONS.map(s => `<option value="${s}">`).join('')}</datalist>
+  ${datalist('detail-labels', DETAIL_SUGGESTIONS)}
   <button type="button" data-cfg="add">+ Dado</button>`;
 
 function syncDetails(draft, form) {
@@ -630,6 +761,151 @@ function openDetailsEditor(company) {
       commit();
     }
   });
+}
+
+/* ========== Central cost editor (components per unit, with validity date) ========== */
+// "Valor ÷ unidades" lets you type a trip total (e.g. 300 / 100) and store the per-unit value
+const componentValue = c => {
+  const value = parseMoney(c.value);
+  const units = parseFloat(String(c.units).replace(',', '.'));
+  return units > 0 ? value / units : value;
+};
+const draftCostTotal = d => d.components.reduce((s, c) => s + componentValue(c), 0);
+
+const costView = d => `
+  <h2>Custo por unidade</h2>
+  ${field('Vigente a partir de', 'from', d.from, 'type="date" required')}
+  ${d.components.map((c, i) => `
+    <div class="card">
+      <div class="row">
+        <input name="n${i}" value="${esc(c.name)}" list="cost-names" placeholder="Componente (ex.: Frete)">
+        <button type="button" class="danger" data-cfg="del" data-i="${i}">×</button>
+      </div>
+      <div class="grid2">
+        ${moneyField('Valor (R$)', 'v' + i, c.value)}
+        ${field('Dividir por (un.)', 'u' + i, c.units, 'inputmode="decimal" placeholder="opcional"')}
+      </div>
+    </div>`).join('')}
+  ${datalist('cost-names', COST_SUGGESTIONS)}
+  <button type="button" data-cfg="add">+ Componente</button>
+  <div class="card preview" id="preview">Total por unidade: ${fmtMoney(draftCostTotal(d))}</div>`;
+
+function syncCost(d, form) {
+  const fd = new FormData(form);
+  d.from = fd.get('from') || d.from;
+  d.components.forEach((c, i) => {
+    c.name = (fd.get('n' + i) || '').trim();
+    c.value = fd.get('v' + i) || '';
+    c.units = fd.get('u' + i) || '';
+  });
+}
+
+function openCostEditor(item, version) {
+  const source = version || sortByFrom(item.costs).slice(-1)[0]; // new versions start from the latest one
+  const draft = {
+    id: version ? version.id : uid(),
+    from: version ? version.from : today(),
+    components: source
+      ? source.components.map(c => ({ id: c.id, name: c.name, value: moneyInput(c.value), units: '' }))
+      : [{ id: uid(), name: 'Compra', value: '', units: '' }]
+  };
+  openDraftDialog({
+    draft,
+    view: costView,
+    sync: syncCost,
+    ops: {
+      add: d => d.components.push({ id: uid(), name: '', value: '', units: '' }),
+      del: (d, i) => d.components.splice(i, 1)
+    },
+    live: (d, form) => {
+      form.querySelector('#preview').textContent = `Total por unidade: ${fmtMoney(draftCostTotal(d))}`;
+    },
+    onSave: d => {
+      const components = d.components
+        .map(c => ({ id: c.id, name: c.name || 'Custo', value: componentValue(c) }))
+        .filter(c => c.value > 0);
+      // One version per start date: saving over an existing date replaces it
+      item.costs = item.costs.filter(v => v.id !== d.id && v.from !== d.from);
+      item.costs.push({ id: d.id, from: d.from, components });
+      commit();
+    }
+  });
+}
+
+/* ========== Product pricing editor (link to central cost + price history) ========== */
+const pricingView = d => `
+  <h2>Preço e custo</h2>
+  <label>Custo (produto central)
+    <select name="catalogId">
+      <option value="">— Sem custo vinculado —</option>
+      ${state.catalog.map(it =>
+        `<option value="${it.id}" ${it.id === d.catalogId ? 'selected' : ''}>${esc(it.name)}</option>`).join('')}
+    </select>
+  </label>
+  <strong>Preço de venda (por vigência)</strong>
+  ${d.prices.map((p, i) => `
+    <div class="card">
+      <div class="grid2">
+        ${field('A partir de', 'pd' + i, p.from, 'type="date" required')}
+        ${moneyField('Preço (R$)', 'pv' + i, p.value)}
+      </div>
+      <button type="button" class="danger" data-cfg="del" data-i="${i}">Remover</button>
+    </div>`).join('')}
+  <button type="button" data-cfg="add">+ Preço (nova vigência)</button>`;
+
+function syncPricing(d, form) {
+  const fd = new FormData(form);
+  d.catalogId = fd.get('catalogId') || '';
+  d.prices.forEach((p, i) => {
+    p.from = fd.get('pd' + i) || p.from;
+    p.value = fd.get('pv' + i) || '';
+  });
+}
+
+function openPricingEditor(product) {
+  const draft = {
+    catalogId: product.catalogId || '',
+    prices: product.prices.map(p => ({ id: p.id, from: p.from, value: moneyInput(p.value) }))
+  };
+  if (!draft.prices.length) draft.prices.push({ id: uid(), from: today(), value: '' });
+  openDraftDialog({
+    draft,
+    view: pricingView,
+    sync: syncPricing,
+    ops: {
+      add: d => d.prices.push({ id: uid(), from: today(), value: '' }),
+      del: (d, i) => d.prices.splice(i, 1)
+    },
+    onSave: d => {
+      product.catalogId = d.catalogId || null;
+      product.prices = d.prices
+        .filter(p => p.from && parseMoney(p.value) > 0)
+        .map(p => ({ id: p.id, from: p.from, value: parseMoney(p.value) }));
+      commit();
+    }
+  });
+}
+
+/* ========== Receipt / expense form ========== */
+// Both records share the same shape: date, label (method or category), value, note
+function openMoneyForm({ title, labelText, suggestions, listKey, labelKey }) {
+  const company = currentCompany();
+  openDialog(`
+    <form>
+      <h2>${title}</h2>
+      ${field('Data', 'date', today(), 'type="date" required')}
+      ${field(labelText, 'label', '', 'list="money-labels" required')}
+      ${datalist('money-labels', suggestions)}
+      ${moneyField('Valor (R$)', 'value', '', 'required')}
+      ${field('Anotação', 'note')}
+      ${dialogButtons()}
+    </form>`, fd => {
+      const value = parseMoney(fd.get('value'));
+      const label = fd.get('label').trim();
+      if (!value || !label) return false;
+      company[listKey].push({ id: uid(), date: fd.get('date'), [labelKey]: label, value, note: fd.get('note').trim() });
+      commit();
+    });
 }
 
 /* ========== Day form ========== */
@@ -766,6 +1042,11 @@ const deltaTag = g => (g === null
 const stat = (label, value, sub = '') => `
   <div class="card stat"><span class="muted">${label}</span><strong>${value}</strong><span>${sub}</span></div>`;
 
+const signed = (n, text) => `<span class="${n >= 0 ? 'up' : 'down'}">${text}</span>`;
+
+const missingNote = f => (f.missing.size
+  ? `<span class="muted">⚠ ${[...f.missing].map(esc).join(' · ')}</span>` : '');
+
 function dailyBars(map, start, end) {
   const days = [];
   for (let d = start; d <= end; d = addDays(d, 1)) days.push({ date: d, sold: (map[d] || {}).sold || 0 });
@@ -789,6 +1070,13 @@ function monthlyTable(rows) {
     <tr><th>Mês</th><th>Total</th><th>Média/dia</th><th>Var. média</th></tr>${body}</table>`;
 }
 
+// Two-column table from a { label: value } map, largest first
+function breakdownTable(map, emptyText) {
+  const rows = Object.entries(map).sort((a, b) => b[1] - a[1]);
+  if (!rows.length) return `<span class="muted">${emptyText}</span>`;
+  return `<table>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${fmtMoney(v)}</td></tr>`).join('')}</table>`;
+}
+
 /* ========== Views ========== */
 function companiesView() {
   const items = state.companies.map(c => `
@@ -801,12 +1089,107 @@ function companiesView() {
     html: `${items}
       <button class="primary" data-action="add-company">+ Empresa</button>
       <div class="btns">
+        <button data-action="open-catalog-list">Custos centrais</button>
+        <button data-action="open-compare">Comparar empresas</button>
+      </div>
+      <div class="btns">
         <button data-action="export">Exportar backup</button>
         <button data-action="import">Importar backup</button>
       </div>`
   };
 }
 
+/* --- Central costs --- */
+function catalogView() {
+  const items = state.catalog.map(it => {
+    const v = versionAt(it.costs, today());
+    return `
+      <button class="card" data-action="open-catalog" data-id="${it.id}">
+        <strong>${esc(it.name)}</strong>
+        <span class="muted">${v ? `Custo atual ${fmtMoney(costTotal(v))} por unidade` : 'Sem custo cadastrado'}</span>
+      </button>`;
+  }).join('') || '<p class="muted">Nenhum produto central. Cadastre P13, P20...</p>';
+  return {
+    title: 'Custos centrais', back: true,
+    html: `
+      <p class="muted">Custo por unidade (compra, frete, motorista, caminhão...) compartilhado por todas as empresas.</p>
+      ${items}
+      <button class="primary" data-action="add-catalog">+ Produto central</button>`
+  };
+}
+
+function catalogItemView() {
+  const item = currentCatalogItem();
+  const versions = sortByFrom(item.costs).reverse().map(v => `
+    <div class="card">
+      <div class="row">
+        <strong>A partir de ${fmtDate(v.from)}</strong>
+        <span class="btns">
+          <button data-action="edit-cost" data-id="${v.id}">Editar</button>
+          <button class="danger" data-action="delete-cost" data-id="${v.id}">×</button>
+        </span>
+      </div>
+      <table>
+        ${v.components.map(c => `<tr><td>${esc(c.name)}</td><td>${fmtMoney(c.value)}</td></tr>`).join('')}
+        <tr class="total"><td>Total por unidade</td><td>${fmtMoney(costTotal(v))}</td></tr>
+      </table>
+    </div>`).join('') || '<p class="muted">Nenhum custo cadastrado.</p>';
+  return {
+    title: item.name, back: true,
+    html: `
+      <button class="primary" data-action="add-cost">+ Novo custo (vigência)</button>
+      ${versions}
+      <div class="btns">
+        <button data-action="rename-catalog">Renomear</button>
+        <button class="danger" data-action="delete-catalog">Excluir</button>
+      </div>`
+  };
+}
+
+/* --- Company comparison --- */
+function compareView() {
+  const { from, to } = periodRange(nav.finPeriod);
+  const key = nav.cmpSort;
+  const rows = state.companies.map(company => ({ company, f: financeFor(company, from, to) }));
+  const value = r => (key === 'margin' ? r.f.margin : r.f[key]);
+  rows.sort((a, b) => (value(b) ?? -1e15) - (value(a) ?? -1e15));
+  const maxAbs = Math.max(1e-9, ...rows.map(r => Math.abs(value(r) ?? 0)));
+  const show = { profit: fmtMoney, revenue: fmtMoney, units: n => `${n} un.`, margin: pctPlain }[key];
+
+  const cards = rows.map((r, i) => {
+    const v = value(r);
+    return `
+      <div class="card">
+        <div class="row"><strong>${i + 1}. ${esc(r.company.name)}</strong><span class="${v < 0 ? 'down' : ''}">${show(v)}</span></div>
+        <div class="hbar"><i class="${v < 0 ? 'neg' : ''}" style="width:${(Math.abs(v ?? 0) / maxAbs) * 100}%"></i></div>
+        <span class="muted">${r.f.units} un. · Receita ${fmtMoney(r.f.revenue)} · Custo ${fmtMoney(r.f.cost)} · Gastos ${fmtMoney(r.f.expenses)}</span>
+        <span class="muted">Lucro ${fmtMoney(r.f.profit)} · Margem ${pctPlain(r.f.margin)}</span>
+        ${missingNote(r.f)}
+      </div>`;
+  }).join('') || '<p class="muted">Nenhuma empresa.</p>';
+
+  const total = rows.reduce((t, r) => ({
+    units: t.units + r.f.units, revenue: t.revenue + r.f.revenue, cost: t.cost + r.f.cost,
+    expenses: t.expenses + r.f.expenses, profit: t.profit + r.f.profit
+  }), { units: 0, revenue: 0, cost: 0, expenses: 0, profit: 0 });
+
+  return {
+    title: 'Comparar empresas', back: true,
+    html: `
+      <div class="grid2">
+        ${selectFilter('Período', 'finPeriod', PERIOD_OPTIONS, nav.finPeriod)}
+        ${selectFilter('Ordenar por', 'cmpSort', COMPARE_SORTS, nav.cmpSort)}
+      </div>
+      ${cards}
+      <div class="card">
+        <strong>Total de todas as empresas</strong>
+        <span class="muted">${total.units} un. · Receita ${fmtMoney(total.revenue)} · Custo ${fmtMoney(total.cost)} · Gastos ${fmtMoney(total.expenses)}</span>
+        ${signed(total.profit, `${total.profit >= 0 ? 'Lucro' : 'Prejuízo'} ${fmtMoney(total.profit)}`)}
+      </div>`
+  };
+}
+
+/* --- Company --- */
 function detailsCard(company) {
   const items = company.details.filter(d => d.value)
     .map(d => `<div class="kv"><span class="muted">${esc(d.label)}</span><span>${esc(d.value)}</span></div>`).join('')
@@ -918,10 +1301,58 @@ function metricsTab(company) {
     <div class="card"><strong>Evolução mensal</strong>${monthlyTable(monthlyRows(m.map))}</div>`;
 }
 
+function financeTab(company) {
+  const { from, to } = periodRange(nav.finPeriod);
+  const f = financeFor(company, from, to);
+  const profitLabel = f.profit >= 0 ? 'Lucro' : 'Prejuízo';
+  const stats = [
+    stat('Receita (vendas × preço)', fmtMoney(f.revenue), `<span class="muted">${f.units} un. vendidas</span>`),
+    stat('Custo dos produtos', fmtMoney(f.cost)),
+    stat('Gastos avulsos', fmtMoney(f.expenses)),
+    stat(profitLabel, signed(f.profit, fmtMoney(f.profit)), `<span class="muted">Margem ${pctPlain(f.margin)}</span>`),
+    stat('Recebido', fmtMoney(f.received)),
+    stat('A receber', fmtMoney(f.toReceive), '<span class="muted">receita − recebido</span>')
+  ].join('');
+
+  const monthRows = lastMonths(6).map(ym => ({ ym, f: financeFor(company, `${ym}-01`, `${ym}-31`) }))
+    .filter(r => r.f.units || r.f.expenses || r.f.received)
+    .map(r => `<tr><td>${r.ym.split('-').reverse().join('/')}</td><td>${fmtDec(r.f.revenue)}</td><td>${fmtDec(r.f.cost)}</td><td>${fmtDec(r.f.expenses)}</td><td>${signed(r.f.profit, fmtDec(r.f.profit))}</td></tr>`).join('');
+
+  const entries = [
+    ...company.receipts.map(r => ({ ...r, kind: 'receipt', label: r.method })),
+    ...company.expenses.map(x => ({ ...x, kind: 'expense', label: x.category }))
+  ].filter(e => e.date >= from && e.date <= to).sort((a, b) => b.date.localeCompare(a.date));
+  const entryCards = entries.map(e => `
+    <div class="card">
+      <div class="row">
+        <strong>${fmtDate(e.date)} · ${e.kind === 'receipt' ? 'Recebimento' : 'Gasto'} · ${esc(e.label)}</strong>
+        <button class="danger" data-action="delete-${e.kind}" data-id="${e.id}">×</button>
+      </div>
+      <span class="${e.kind === 'receipt' ? 'up' : 'down'}">${fmtMoney(e.value)}</span>
+      ${e.note ? `<span class="muted">${esc(e.note)}</span>` : ''}
+    </div>`).join('') || '<p class="muted">Nenhum recebimento ou gasto no período.</p>';
+
+  return `
+    ${selectFilter('Período', 'finPeriod', PERIOD_OPTIONS, nav.finPeriod)}
+    <div class="grid2">${stats}</div>
+    ${missingNote(f)}
+    <div class="card"><strong>Formas de pagamento</strong>${breakdownTable(f.byMethod, 'Nenhum recebimento no período.')}</div>
+    <div class="card"><strong>Gastos por categoria</strong>${breakdownTable(f.byCategory, 'Nenhum gasto no período.')}</div>
+    <div class="card"><strong>Resultado por mês</strong>
+      ${monthRows ? `<table class="tight"><tr><th>Mês</th><th>Receita</th><th>Custo</th><th>Gastos</th><th>Lucro</th></tr>${monthRows}</table>` : '<span class="muted">Sem dados.</span>'}
+    </div>
+    <div class="btns">
+      <button class="primary" data-action="add-receipt">+ Recebimento</button>
+      <button class="primary" data-action="add-expense">+ Gasto</button>
+    </div>
+    ${entryCards}`;
+}
+
 const COMPANY_TABS = [
   ['products', 'Produtos', productsTab],
-  ['moves', 'Movimentações', movesTab],
-  ['metrics', 'Métricas', metricsTab]
+  ['moves', 'Movim.', movesTab],
+  ['metrics', 'Métricas', metricsTab],
+  ['finance', 'Financeiro', financeTab]
 ];
 
 function companyView() {
@@ -941,6 +1372,22 @@ function companyView() {
       </div>
       <button class="danger" data-action="delete-company">Excluir empresa</button>`
   };
+}
+
+/* --- Product --- */
+function pricingCard(product) {
+  const price = priceAt(product, today());
+  const cost = unitCostAt(product, today());
+  const item = catalogItem(product.catalogId);
+  const unitMargin = price !== null && cost !== null ? price - cost : null;
+  const kv = (label, content) => `<div class="kv"><span class="muted">${label}</span><span>${content}</span></div>`;
+  return `
+    <div class="card">
+      <div class="row"><strong>Preço e custo</strong><button data-action="edit-pricing">Editar</button></div>
+      ${kv('Preço de venda', price === null ? '—' : fmtMoney(price))}
+      ${kv(`Custo${item ? ` (${esc(item.name)})` : ''}`, cost === null ? '—' : fmtMoney(cost))}
+      ${unitMargin === null ? '' : kv('Margem por unidade', signed(unitMargin, fmtMoney(unitMargin)))}
+    </div>`;
 }
 
 function dayCard(company, r) {
@@ -989,6 +1436,7 @@ function productView() {
   return {
     title: `${c.name} · ${p.name}`, back: true,
     html: `
+      ${pricingCard(p)}
       <button class="primary" data-action="add-day">+ Dia de estoque</button>
       ${days}
       <div class="btns">
@@ -998,7 +1446,11 @@ function productView() {
   };
 }
 
-const views = { companies: companiesView, company: companyView, product: productView };
+const views = {
+  companies: companiesView, company: companyView, product: productView,
+  catalog: catalogView, catalogItem: catalogItemView, compare: compareView
+};
+const BACK = { company: 'companies', product: 'company', catalog: 'companies', catalogItem: 'catalog', compare: 'companies' };
 
 let lastViewKey = '';
 function render() {
@@ -1010,7 +1462,7 @@ function render() {
     nav.screen = 'companies';
     v = views.companies();
   }
-  const key = [nav.screen, nav.cid, nav.pid].join('|');
+  const key = [nav.screen, nav.cid, nav.pid, nav.catId].join('|');
   if (key !== lastViewKey) { $scroll.scrollTop = 0; lastViewKey = key; } // new screen -> start at the top
   $top.innerHTML = `${v.back ? '<button class="back" data-action="back">←</button>' : ''}<h1>${esc(v.title)}</h1>`;
   $app.innerHTML = v.html;
@@ -1018,10 +1470,7 @@ function render() {
 
 /* ========== Actions (dispatched via data-action) ========== */
 const actions = {
-  back() {
-    nav.screen = nav.screen === 'product' ? 'company' : 'companies';
-    render();
-  },
+  back() { nav.screen = BACK[nav.screen] || 'companies'; render(); },
   'open-company'(d) {
     Object.assign(nav, {
       screen: 'company', cid: d.id, tab: 'products', detailsOpen: false,
@@ -1030,6 +1479,9 @@ const actions = {
     render();
   },
   'open-product'(d) { Object.assign(nav, { screen: 'product', pid: d.id }); render(); },
+  'open-catalog-list'() { nav.screen = 'catalog'; render(); },
+  'open-catalog'(d) { Object.assign(nav, { screen: 'catalogItem', catId: d.id }); render(); },
+  'open-compare'() { nav.screen = 'compare'; render(); },
   tab(d) { nav.tab = d.tab; render(); },
   'toggle-details'() { nav.detailsOpen = !nav.detailsOpen; render(); },
   'edit-details': () => openDetailsEditor(currentCompany()),
@@ -1051,7 +1503,7 @@ const actions = {
   'add-product'() {
     const c = currentCompany();
     askName('Novo produto', '', name => {
-      c.products.push({ id: uid(), name, days: {} });
+      c.products.push({ id: uid(), name, days: {}, catalogId: null, prices: [] });
       commit();
     });
   },
@@ -1069,6 +1521,7 @@ const actions = {
     nav.screen = 'company';
     commit();
   },
+  'edit-pricing': () => openPricingEditor(currentProduct()),
 
   'add-day': () => openDayForm(),
   'edit-day': d => openDayForm(d.date),
@@ -1086,6 +1539,57 @@ const actions = {
     commit();
   },
 
+  'add-receipt': () => openMoneyForm({
+    title: 'Novo recebimento', labelText: 'Forma de pagamento', listKey: 'receipts', labelKey: 'method',
+    suggestions: unique([...PAYMENT_METHODS, ...currentCompany().receipts.map(r => r.method)])
+  }),
+  'add-expense': () => openMoneyForm({
+    title: 'Novo gasto', labelText: 'Categoria', listKey: 'expenses', labelKey: 'category',
+    suggestions: unique([...EXPENSE_CATEGORIES, ...currentCompany().expenses.map(x => x.category)])
+  }),
+  'delete-receipt'(d) {
+    if (!confirm('Excluir este recebimento?')) return;
+    const c = currentCompany();
+    c.receipts = c.receipts.filter(r => r.id !== d.id);
+    commit();
+  },
+  'delete-expense'(d) {
+    if (!confirm('Excluir este gasto?')) return;
+    const c = currentCompany();
+    c.expenses = c.expenses.filter(x => x.id !== d.id);
+    commit();
+  },
+
+  'add-catalog'() {
+    askName('Novo produto central', '', name => {
+      state.catalog.push({ id: uid(), name, costs: [] });
+      commit();
+    });
+  },
+  'rename-catalog'() {
+    const item = currentCatalogItem();
+    askName('Renomear produto central', item.name, name => { item.name = name; commit(); });
+  },
+  'delete-catalog'() {
+    const item = currentCatalogItem();
+    if (!confirm(`Excluir "${item.name}"? Os produtos vinculados ficam sem custo.`)) return;
+    state.companies.forEach(c => c.products.forEach(p => { if (p.catalogId === item.id) p.catalogId = null; }));
+    state.catalog = state.catalog.filter(x => x.id !== item.id);
+    nav.screen = 'catalog';
+    commit();
+  },
+  'add-cost': () => openCostEditor(currentCatalogItem(), null),
+  'edit-cost'(d) {
+    const item = currentCatalogItem();
+    openCostEditor(item, item.costs.find(v => v.id === d.id));
+  },
+  'delete-cost'(d) {
+    if (!confirm('Excluir esta vigência de custo?')) return;
+    const item = currentCatalogItem();
+    item.costs = item.costs.filter(v => v.id !== d.id);
+    commit();
+  },
+
   export: exportBackup,
   import: importBackup
 };
@@ -1097,7 +1601,7 @@ document.addEventListener('click', e => {
   if (el && actions[el.dataset.action]) actions[el.dataset.action](el.dataset);
 });
 
-// Filters (movement dates, metrics product/period) write straight into nav
+// Filters (movement dates, metrics, finance, comparison) write straight into nav
 $app.addEventListener('change', e => {
   const key = e.target.dataset.filter;
   if (key) { nav[key] = e.target.value; render(); }
