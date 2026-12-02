@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-title" content="INVENTORY">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon-192.png">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-icon.png">
 <title>INVENTORY</title>
 <style>
   :root {
@@ -16,13 +16,17 @@
     --brand: #0f766e; --danger: #b42318; --ok: #15803d; --line: #e2e8f0;
   }
   * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; }
-  body { margin: 0; font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--ink);
+  html { -webkit-text-size-adjust: 100%; background: var(--brand); }
+  /* Page itself never scrolls: only <main> does, so the header cannot detach on iOS overscroll */
+  html, body { height: 100%; margin: 0; overflow: hidden; }
+  body { display: flex; flex-direction: column; height: 100vh; height: 100dvh;
+         font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--ink);
          touch-action: manipulation; }
-  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 8px;
+  header { flex: none; display: flex; align-items: center; gap: 8px;
            padding: 12px 16px; background: var(--brand); color: #fff; }
   header h1 { font-size: 1.1rem; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  main { max-width: 640px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  main { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: none; -webkit-overflow-scrolling: touch; }
+  #app { max-width: 640px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 
   button { font: inherit; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px;
            background: #fff; color: var(--ink); cursor: pointer; }
@@ -31,9 +35,9 @@
   .back { background: transparent; color: #fff; border: 0; font-size: 1.3rem; padding: 4px 8px; }
 
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px;
-          text-align: left; display: flex; flex-direction: column; gap: 6px; }
+          text-align: left; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .row input { flex: 1; min-width: 0; }
+  .row input { flex: 1; }
   .kv { display: flex; justify-content: space-between; gap: 12px; }
   .kv span:last-child { text-align: right; word-break: break-word; }
   .btns { display: flex; gap: 8px; }
@@ -59,24 +63,28 @@
   .wk i { width: 70%; background: var(--brand); min-height: 1px; border-radius: 3px 3px 0 0; }
   .wk b { font-weight: 400; color: var(--muted); }
 
-  dialog { border: 0; border-radius: 14px; padding: 16px; width: min(92vw, 420px); max-height: 90vh; overflow: auto; }
+  dialog { border: 0; border-radius: 14px; padding: 16px; width: min(92vw, 420px);
+           max-height: 90vh; overflow-x: hidden; overflow-y: auto; }
   dialog::backdrop { background: rgba(0, 0, 0, .4); }
-  dialog form { display: flex; flex-direction: column; gap: 10px; }
+  dialog form { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
   dialog h2 { margin: 0; font-size: 1.1rem; }
-  label { display: flex; flex-direction: column; gap: 4px; font-size: .9rem; color: var(--muted); }
+  label { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: .9rem; color: var(--muted); }
   label.check { flex-direction: row; align-items: center; gap: 8px; }
-  /* 16px minimum prevents iOS Safari from zooming on focus */
+  /* 16px minimum prevents iOS Safari from zooming on focus; width rules stop horizontal overflow */
   input, select, textarea { font: inherit; font-size: 16px; padding: 10px; border: 1px solid var(--line);
-                            border-radius: 8px; color: var(--ink); background: #fff; }
-  input[type=checkbox] { width: 20px; height: 20px; padding: 0; }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+                            border-radius: 8px; color: var(--ink); background: #fff;
+                            width: 100%; min-width: 0; max-width: 100%; }
+  textarea { resize: vertical; }
+  input[type=date] { -webkit-appearance: none; appearance: none; min-height: 44px; }
+  input[type=checkbox] { width: 20px; height: 20px; padding: 0; flex: none; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
   .preview { font-weight: 700; }
   .preview.neg { color: var(--danger); }
 </style>
 </head>
 <body>
 <header id="top"></header>
-<main id="app"></main>
+<main id="scroll"><div id="app"></div></main>
 <dialog id="dlg"></dialog>
 
 <script>
@@ -176,12 +184,18 @@ const cloneConfig = src => JSON.parse(JSON.stringify({
   counters: src.counters, entryTypes: src.entryTypes, showTotal: !!src.showTotal
 }));
 
-/* ========== Data migrations ========== */
+/* ========== Data migrations and repair ========== */
 const CURRENT_VERSION = 3;
+
+// Legacy (v1) day with fixed gas fields -> generic day, same ids as the Gas template
+const legacyDay = e => ({
+  open: e.open ? { full: e.open.full, empty: e.open.empty } : null,
+  values: { sold: e.sold || 0, noReturn: e.noReturn || 0, dropped: e.droppedFull || 0, picked: e.pickedEmpty || 0 }
+});
 
 // MIGRATIONS[n] upgrades version n+1 data to version n+2 (v1 data has no version field)
 const MIGRATIONS = [
-  // v1 -> v2: fixed gas fields become the Gas template, keeping the same ids so closings stay identical
+  // v1 -> v2: fixed gas fields become the Gas template, keeping closings identical
   data => ({
     version: 2,
     companies: data.companies.map(c => ({
@@ -191,10 +205,7 @@ const MIGRATIONS = [
       moves: c.moves || [],
       products: (c.products || []).map(p => ({
         ...p,
-        days: Object.fromEntries(Object.entries(p.days || {}).map(([date, e]) => [date, {
-          open: e.open ? { full: e.open.full, empty: e.open.empty } : null,
-          values: { sold: e.sold || 0, noReturn: e.noReturn || 0, dropped: e.droppedFull || 0, picked: e.pickedEmpty || 0 }
-        }]))
+        days: Object.fromEntries(Object.entries(p.days || {}).map(([date, e]) => [date, legacyDay(e)]))
       }))
     }))
   }),
@@ -219,6 +230,37 @@ function migrate(data) {
   return data;
 }
 
+// Self-healing pass: fixes records written in an older shape (e.g. by an outdated index.html).
+// Idempotent and non-destructive; returns true when something was changed.
+function normalizeCompany(c) {
+  let changed = false;
+  const fix = (cond, fn) => { if (cond) { fn(); changed = true; } };
+
+  fix(!Array.isArray(c.counters) || !Array.isArray(c.entryTypes),
+    () => Object.assign(c, { template: c.template || 'gas' }, cloneConfig(TEMPLATES.gas)));
+  fix(!c.id, () => { c.id = uid(); });
+  fix(!Array.isArray(c.moves), () => { c.moves = []; });
+  fix(!Array.isArray(c.details), () => { c.details = []; });
+  fix(!Array.isArray(c.products), () => { c.products = []; });
+  fix(typeof c.showTotal !== 'boolean', () => { c.showTotal = !!(TEMPLATES[c.template] || {}).showTotal; });
+  c.entryTypes.forEach(t => fix(!t.effects, () => { t.effects = {}; }));
+
+  c.products.forEach(p => {
+    fix(!p.id, () => { p.id = uid(); });
+    fix(!p.days || typeof p.days !== 'object', () => { p.days = {}; });
+    Object.entries(p.days).forEach(([date, e]) => {
+      fix(!e || !e.values, () => { p.days[date] = legacyDay(e || {}); });
+    });
+  });
+  return changed;
+}
+
+function normalizeState(data) {
+  let changed = false;
+  data.companies.forEach(c => { if (normalizeCompany(c)) changed = true; });
+  return changed;
+}
+
 /* ========== State and navigation ========== */
 // company: { counters[], entryTypes[], showTotal, details[], products[{ days{ date: { open, values } } }], moves[] }
 // move: { id, date, productId, text, direction?: 'in'|'out', counterId?, qty? }
@@ -230,6 +272,7 @@ const nav = {
 };
 
 const $top = document.getElementById('top');
+const $scroll = document.getElementById('scroll');
 const $app = document.getElementById('app');
 const $dlg = document.getElementById('dlg');
 
@@ -390,6 +433,11 @@ function monthlyRows(map) {
 async function commit() {
   render();
   await Store.set('state', state);
+}
+
+// Stores a safety copy only if that slot is still empty (never overwrites an earlier original)
+async function keepCopy(key, json) {
+  if (!(await Store.get(key))) await Store.set(key, JSON.parse(json));
 }
 
 /* ========== Dialog helpers ========== */
@@ -692,6 +740,7 @@ function importBackup() {
       if (!Array.isArray(data.companies) || (data.version || 1) > CURRENT_VERSION) throw new Error('invalid');
       if (!confirm('Substituir todos os dados atuais pelo backup?')) return;
       state = migrate(data); // accepts any older backup version
+      normalizeState(state);
       nav.screen = 'companies';
       await commit();
     } catch {
@@ -745,7 +794,7 @@ function companiesView() {
   const items = state.companies.map(c => `
     <button class="card" data-action="open-company" data-id="${c.id}">
       <strong>${esc(c.name)}</strong>
-      <span class="muted">${c.products.length} produto(s)</span>
+      <span class="muted">${(c.products || []).length} produto(s)</span>
     </button>`).join('') || '<p class="muted">Nenhuma empresa. Adicione a primeira.</p>';
   return {
     title: 'INVENTORY', back: false,
@@ -951,8 +1000,18 @@ function productView() {
 
 const views = { companies: companiesView, company: companyView, product: productView };
 
+let lastViewKey = '';
 function render() {
-  const v = views[nav.screen]();
+  let v;
+  try {
+    v = views[nav.screen]();
+  } catch (err) {
+    console.error(err); // keeps the app usable if a single record is broken
+    nav.screen = 'companies';
+    v = views.companies();
+  }
+  const key = [nav.screen, nav.cid, nav.pid].join('|');
+  if (key !== lastViewKey) { $scroll.scrollTop = 0; lastViewKey = key; } // new screen -> start at the top
   $top.innerHTML = `${v.back ? '<button class="back" data-action="back">←</button>' : ''}<h1>${esc(v.title)}</h1>`;
   $app.innerHTML = v.html;
 }
@@ -1047,14 +1106,15 @@ $app.addEventListener('change', e => {
 /* ========== Init ========== */
 (async function init() {
   const raw = await Store.get('state');
-  if (raw) {
+  if (raw && Array.isArray(raw.companies)) {
+    const snapshot = JSON.stringify(raw);
     const version = raw.version || 1;
-    if (version < CURRENT_VERSION) {
-      await Store.set(`legacy-v${version}`, raw); // untouched copy of the pre-migration data
-      state = migrate(raw);
+    state = version < CURRENT_VERSION ? migrate(raw) : raw;
+    const repaired = normalizeState(state);
+    if (version < CURRENT_VERSION || repaired) {
+      // Keep an untouched copy of what was there before changing it
+      await keepCopy(version < CURRENT_VERSION ? `legacy-v${version}` : 'pre-repair', snapshot);
       await Store.set('state', state);
-    } else {
-      state = raw;
     }
   }
   render();
