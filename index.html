@@ -191,19 +191,34 @@ const TEMPLATES = {
   }
 };
 
-// Deep copy of only the configurable part (counters, entry types, total flag, price types)
+// Payment methods every company starts with; cash and "Fiado" are locked (no fee, cannot be renamed)
+const PAYMENT_METHODS = ['Dinheiro', 'Pix', 'Cartão', 'Fiado'];
+const LOCKED_METHODS = ['Dinheiro', 'Fiado'];
+function defaultMethods() {
+  return PAYMENT_METHODS.map(name => ({ id: uid(), name, fee: 0, locked: LOCKED_METHODS.includes(name) }));
+}
+
+// Deep copy of only the configurable part (counters, entry types, total flag, price types, payment methods)
 const cloneConfig = src => JSON.parse(JSON.stringify({
-  counters: src.counters, entryTypes: src.entryTypes, showTotal: !!src.showTotal, priceTypes: src.priceTypes || []
+  counters: src.counters, entryTypes: src.entryTypes, showTotal: !!src.showTotal,
+  priceTypes: src.priceTypes || [], paymentMethods: src.paymentMethods || defaultMethods()
 }));
 
 /* ========== Data migrations and repair ========== */
-const CURRENT_VERSION = 6;
+const CURRENT_VERSION = 7;
 
 // Legacy (v1) day with fixed gas fields -> generic day, same ids as the Gas template
 const legacyDay = e => ({
   open: e.open ? { full: e.open.full, empty: e.open.empty } : null,
   values: { sold: e.sold || 0, noReturn: e.noReturn || 0, dropped: e.droppedFull || 0, picked: e.pickedEmpty || 0 }
 });
+
+// Default methods plus any other method name already used in sales or receipts (fee 0 until configured)
+function methodsFor(company) {
+  const extra = unique([...(company.sales || []), ...(company.receipts || [])].map(x => x.method))
+    .filter(name => name && !PAYMENT_METHODS.includes(name));
+  return [...defaultMethods(), ...extra.map(name => ({ id: uid(), name, fee: 0 }))];
+}
 
 // MIGRATIONS[n] upgrades version n+1 data to version n+2 (v1 data has no version field)
 const MIGRATIONS = [
@@ -262,6 +277,12 @@ const MIGRATIONS = [
       cashCounts: c.cashCounts || {},
       cashOpen: c.cashOpen || {}
     }))
+  }),
+  // v6 -> v7: payment methods with fees per company
+  data => ({
+    ...data,
+    version: 7,
+    companies: data.companies.map(c => ({ ...c, paymentMethods: c.paymentMethods || methodsFor(c) }))
   })
 ];
 
@@ -287,6 +308,7 @@ function normalizeCompany(c) {
   ['moves', 'details', 'products', 'receipts', 'expenses', 'employees', 'priceTypes', 'sales', 'deposits'].forEach(key =>
     fix(!Array.isArray(c[key]), () => { c[key] = []; }));
   ['cashCounts', 'cashOpen'].forEach(key => fix(!isMap(c[key]), () => { c[key] = {}; }));
+  fix(!Array.isArray(c.paymentMethods), () => { c.paymentMethods = methodsFor(c); });
   fix(typeof c.showTotal !== 'boolean', () => { c.showTotal = !!(TEMPLATES[c.template] || {}).showTotal; });
   c.entryTypes.forEach(t => fix(!t.effects, () => { t.effects = {}; }));
   c.employees.forEach(emp => {
@@ -324,11 +346,12 @@ function normalizeState(data) {
 /* ========== State and navigation ========== */
 // state: { version, catalog[{ id, name, costs[{ id, from, components[{ id, name, value }] }] }],
 //          fixedMonthly[{ id, name, versions[{ id, from, value }] }], fixedOnce[{ id, month, name, value }], companies[] }
-// company: { counters[], entryTypes[], showTotal, priceTypes[{ id, name }], details[], employees[],
-//            sales[], deposits[], receipts[], expenses[], moves[], cashCounts{ date: value }, cashOpen{ date: value },
+// company: { counters[], entryTypes[], showTotal, priceTypes[{ id, name }], paymentMethods[{ id, name, fee (%), locked? }],
+//            details[], employees[], sales[], deposits[], receipts[], expenses[], moves[],
+//            cashCounts{ date: value }, cashOpen{ date: value },
 //            products[{ catalogId, prices[{ id, from, value, special{ typeId: value } }],
 //                       days{ date: { open, values, extras{ typeId: qty } } } }] }
-// sale: { id, date, productId, qty, priceTypeId, method, value, noReturn }
+// sale: { id, date, productId, qty, priceTypeId, method, value, noReturn }   (value = amount charged, before the method fee)
 // deposit: { id, date, value, note }   receipt: { id, date, method, value, note }
 // expense: { id, date, category, method?, value, note }
 // move: { id, date, productId, text, direction?: 'in'|'out', counterId?, qty?, partner?: 'supplier'|companyId, transferId? }
@@ -355,7 +378,6 @@ const EMPLOYEE_SUGGESTIONS = ['CPF', 'Telefone', 'Endereço', 'Chave Pix', 'Cont
 const ROLE_SUGGESTIONS = ['Gerente', 'Motorista', 'Ajudante', 'Atendente', 'Entregador'];
 const FIXED_SUGGESTIONS = ['Gerente', 'Motorista', 'Ajudante', 'Caminhão', 'Seguro'];
 const ONCE_SUGGESTIONS = ['Manutenção', 'Combustível', 'Multa', 'Outros'];
-const PAYMENT_METHODS = ['Dinheiro', 'Pix', 'Cartão', 'Fiado'];
 const EXPENSE_METHODS = ['Dinheiro', 'Pix', 'Cartão'];
 const EXPENSE_CATEGORIES = ['Manutenção', 'Combustível', 'Impostos', 'Outros'];
 const COST_SUGGESTIONS = ['Compra', 'Frete', 'Combustível', 'Pedágio'];
@@ -368,6 +390,7 @@ const fmtMonth = ym => ym.split('-').reverse().join('/');
 const fmtNum = n => (Number.isInteger(n) ? String(n) : n.toFixed(1).replace('.', ','));
 const fmtPct = g => (g === null ? '—' : `${g > 0 ? '+' : ''}${g.toFixed(1).replace('.', ',')}%`);
 const pctPlain = g => (g === null ? '—' : `${g.toFixed(1).replace('.', ',')}%`);
+const fmtRate = pct => `${String(+pct.toFixed(2)).replace('.', ',')}%`;
 const fmtMoney = n => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const fmtDec = n => n.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const esc = s => String(s).replace(/[&<>"']/g,
@@ -414,6 +437,26 @@ const sumCounters = (company, obj) => company.counters.reduce((s, c) => s + (obj
 const unique = list => [...new Set(list)];
 const isCash = method => String(method || 'Dinheiro').toLowerCase() === 'dinheiro';
 const sumBy = (list, pick) => list.reduce((s, x) => s + pick(x), 0);
+
+// Swap a list item with its neighbour (dir -1 = up, +1 = down)
+const moveItem = (list, i, dir) => {
+  const j = i + dir;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+};
+
+// Payment method fee as a fraction (e.g. 3% -> 0.03); unknown methods have no fee
+const feeOf = (company, method) => {
+  const m = company.paymentMethods.find(x => x.name === method);
+  return m ? (m.fee || 0) / 100 : 0;
+};
+const methodNames = company => unique([
+  ...company.paymentMethods.map(m => m.name), ...company.sales.map(s => s.method), ...company.receipts.map(r => r.method)
+]);
+
+// Sales types come from the cash register; the stock adjustment form only handles the other types
+const isSalesType = t => t.metric || t.id === 'noReturn';
+const stockTypes = company => company.entryTypes.filter(t => !isSalesType(t));
 
 /* ========== Stock logic ========== */
 // Closing per counter = opening + sum(effect * quantity) + movement adjustments
@@ -687,11 +730,11 @@ function payrollFor(company, from, to) {
 }
 
 // Result for one company in a date range
-// revenue = sales lines (actual values) + manual days (units * price)
-// profit = revenue - product cost - central fixed share - payroll - own expenses
+// revenue = sales lines (amount charged) + manual days (units * price)
+// profit = revenue - product cost - central fixed share - payroll - own expenses - payment fees
 function financeFor(company, from, to) {
   const f = {
-    units: 0, revenue: 0, cost: 0, fixed: 0, payroll: 0, expenses: 0, received: 0,
+    units: 0, revenue: 0, cost: 0, fixed: 0, payroll: 0, expenses: 0, fees: 0, received: 0,
     byMethod: {}, byCategory: {}, missing: new Set()
   };
   company.products.forEach(p => productDates(company, p).forEach(date => {
@@ -713,9 +756,12 @@ function financeFor(company, from, to) {
   }));
   f.payroll = payrollFor(company, from, to);
   const inRange = x => x.date >= from && x.date <= to;
+  // Money received is net of the method fee; the fee itself is a cost line
   const addReceived = (method, value) => {
-    f.received += value;
-    f.byMethod[method] = (f.byMethod[method] || 0) + value;
+    const fee = value * feeOf(company, method);
+    f.fees += fee;
+    f.received += value - fee;
+    f.byMethod[method] = (f.byMethod[method] || 0) + value - fee;
   };
   company.receipts.filter(inRange).forEach(r => addReceived(r.method, r.value));
   company.sales.filter(s => inRange(s) && s.method !== 'Fiado').forEach(s => addReceived(s.method, s.value));
@@ -723,9 +769,9 @@ function financeFor(company, from, to) {
     f.expenses += x.value;
     f.byCategory[x.category] = (f.byCategory[x.category] || 0) + x.value;
   });
-  f.profit = f.revenue - f.cost - f.fixed - f.payroll - f.expenses;
+  f.profit = f.revenue - f.cost - f.fixed - f.payroll - f.expenses - f.fees;
   f.margin = f.revenue ? (f.profit / f.revenue) * 100 : null;
-  f.toReceive = f.revenue - f.received;
+  f.toReceive = f.revenue - f.received - f.fees;
   return f;
 }
 
@@ -775,6 +821,7 @@ function cashDay(company, date) {
     date, sales, byMethod, stock,
     units: sumBy(sales, s => s.qty),
     salesValue: sumBy(sales, s => s.value),
+    fees: sumBy(sales, s => s.value * feeOf(company, s.method)),
     deposits: on(company.deposits),
     expenses: on(company.expenses),
     receipts: on(company.receipts),
@@ -904,25 +951,35 @@ function openCompanyForm() {
     });
 }
 
-/* ========== Config editor (counters, entry types, price types) ========== */
+/* ========== Config editor (counters, entry types, price types, payment methods) ========== */
 const EFFECT_OPTIONS = [[1, 'Soma'], [-1, 'Subtrai'], [0, 'Não altera']];
+
+// Up / down / remove buttons shared by every reorderable row
+const rowActions = (kind, i) => `
+  <span class="acts">
+    <button type="button" class="mini" data-cfg="up-${kind}" data-i="${i}">↑</button>
+    <button type="button" class="mini" data-cfg="down-${kind}" data-i="${i}">↓</button>
+    <button type="button" class="mini danger" data-cfg="del-${kind}" data-i="${i}">×</button>
+  </span>`;
 
 const configView = d => `
   <h2>Controle de estoque</h2>
   <strong>Contadores</strong>
+  <span class="muted">A ordem define as colunas e os campos de abertura.</span>
   ${d.counters.map((c, i) => `
     <div class="row">
       <input name="c${i}" value="${esc(c.name)}" placeholder="Nome do contador" required>
-      <button type="button" class="danger" data-cfg="del-counter" data-i="${i}">×</button>
+      ${rowActions('counter', i)}
     </div>`).join('')}
   <button type="button" data-cfg="add-counter">+ Contador</button>
   <label class="check"><input type="checkbox" name="showTotal" ${d.showTotal ? 'checked' : ''}> Mostrar total (soma dos contadores)</label>
   <strong>Lançamentos do dia</strong>
+  <span class="muted">A ordem define a sequência dos campos no lançamento.</span>
   ${d.entryTypes.map((t, i) => `
     <div class="card">
       <div class="row">
         <input name="t${i}" value="${esc(t.name)}" placeholder="Nome do lançamento" required>
-        <button type="button" class="danger" data-cfg="del-type" data-i="${i}">×</button>
+        ${rowActions('type', i)}
       </div>
       ${d.counters.map((c, j) =>
         `<label>${esc(c.name || 'Contador')}<select name="e${i}_${j}">${options(EFFECT_OPTIONS, t.effects[c.id] || 0)}</select></label>`).join('')}
@@ -934,15 +991,33 @@ const configView = d => `
   ${d.priceTypes.map((t, i) => `
     <div class="row">
       <input name="pt${i}" value="${esc(t.name)}" placeholder="Nome (ex.: Gás do povo)" required>
-      <button type="button" class="danger" data-cfg="del-ptype" data-i="${i}">×</button>
+      <button type="button" class="mini danger" data-cfg="del-ptype" data-i="${i}">×</button>
     </div>`).join('')}
-  <button type="button" data-cfg="add-ptype">+ Tipo de preço</button>`;
+  <button type="button" data-cfg="add-ptype">+ Tipo de preço</button>
+  <strong>Formas de pagamento e taxas</strong>
+  <span class="muted">A taxa (%) é descontada do valor cobrado antes de contar no financeiro.</span>
+  ${d.paymentMethods.map((m, i) => (m.locked
+    ? `<div class="row"><span>${esc(m.name)}</span><span class="muted">sem taxa</span></div>`
+    : `<div class="card">
+        <div class="grid2">
+          ${field('Nome', 'pm' + i, m.name, 'required')}
+          ${field('Taxa (%)', 'pf' + i, m.fee ? String(m.fee).replace('.', ',') : '', 'inputmode="decimal" placeholder="0"')}
+        </div>
+        <button type="button" class="danger" data-cfg="del-method" data-i="${i}">Remover</button>
+      </div>`)).join('')}
+  <button type="button" data-cfg="add-method">+ Forma de pagamento</button>`;
 
 function syncConfig(draft, form) {
   const fd = new FormData(form);
   draft.showTotal = fd.get('showTotal') === 'on';
   draft.counters.forEach((c, i) => { c.name = (fd.get('c' + i) || '').trim(); });
   draft.priceTypes.forEach((t, i) => { t.name = (fd.get('pt' + i) || '').trim(); });
+  draft.paymentMethods.forEach((m, i) => {
+    if (m.locked) return;
+    m.name = (fd.get('pm' + i) || '').trim();
+    const fee = parseFloat(String(fd.get('pf' + i) || '').replace(',', '.'));
+    m.fee = Number.isFinite(fee) ? Math.min(Math.max(fee, 0), 100) : 0;
+  });
   draft.entryTypes.forEach((t, i) => {
     t.name = (fd.get('t' + i) || '').trim();
     t.metric = fd.get('m' + i) === 'on';
@@ -961,10 +1036,16 @@ const CONFIG_OPS = {
     const [removed] = d.counters.splice(i, 1);
     d.entryTypes.forEach(t => { delete t.effects[removed.id]; });
   },
+  'up-counter': (d, i) => moveItem(d.counters, i, -1),
+  'down-counter': (d, i) => moveItem(d.counters, i, 1),
   'add-type': d => d.entryTypes.push({ id: uid(), name: '', effects: {}, metric: false }),
   'del-type': (d, i) => { if (d.entryTypes.length > 1) d.entryTypes.splice(i, 1); },
+  'up-type': (d, i) => moveItem(d.entryTypes, i, -1),
+  'down-type': (d, i) => moveItem(d.entryTypes, i, 1),
   'add-ptype': d => d.priceTypes.push({ id: uid(), name: '' }),
-  'del-ptype': (d, i) => d.priceTypes.splice(i, 1)
+  'del-ptype': (d, i) => d.priceTypes.splice(i, 1),
+  'add-method': d => d.paymentMethods.push({ id: uid(), name: '', fee: 0 }),
+  'del-method': (d, i) => { if (!d.paymentMethods[i].locked) d.paymentMethods.splice(i, 1); }
 };
 
 function openConfigEditor(company) {
@@ -975,6 +1056,7 @@ function openConfigEditor(company) {
     ops: CONFIG_OPS,
     onSave: draft => {
       draft.priceTypes = draft.priceTypes.filter(t => t.name); // drop blank names
+      draft.paymentMethods = draft.paymentMethods.filter(m => m.locked || m.name);
       Object.assign(company, draft);
       commit();
     }
@@ -1321,7 +1403,7 @@ function openMoneyForm({ title, date, listKey, labelKey, labelText, suggestions 
     });
 }
 
-// One sale line; the value follows quantity x price until you type it manually
+// One sale line; the value (amount charged) follows quantity x price until you type it manually
 function openSaleForm(date, sale) {
   const company = currentCompany();
   if (!company.products.length) { alert('Cadastre um produto antes de lançar vendas.'); return; }
@@ -1329,7 +1411,6 @@ function openSaleForm(date, sale) {
     date, productId: nav.sale.productId || company.products[0].id, qty: 1, priceTypeId: '',
     method: nav.sale.method || 'Dinheiro', value: 0, noReturn: false
   };
-  const methods = unique([...PAYMENT_METHODS, ...company.sales.map(s => s.method), ...company.receipts.map(r => r.method)]);
   const hasNoReturn = company.entryTypes.some(t => t.id === 'noReturn');
   const form = openDialog(`
     <form>
@@ -1341,8 +1422,8 @@ function openSaleForm(date, sale) {
         <label>Tipo de preço<select name="priceTypeId">${options([['', 'Geral'], ...company.priceTypes.map(t => [t.id, t.name])], defaults.priceTypeId)}</select></label>
       </div>
       <div class="grid2">
-        <label>Pagamento<select name="method">${options(methods.map(m => [m, m]), defaults.method)}</select></label>
-        ${moneyField('Valor total (R$)', 'value', moneyInput(defaults.value), 'required')}
+        <label>Pagamento<select name="method">${options(methodNames(company).map(m => [m, m]), defaults.method)}</select></label>
+        ${moneyField('Valor cobrado (R$)', 'value', moneyInput(defaults.value), 'required')}
       </div>
       ${hasNoReturn ? `<label class="check"><input type="checkbox" name="noReturn" ${defaults.noReturn ? 'checked' : ''}> Sem retorno de vazio</label>` : ''}
       <span class="muted" id="price-hint"></span>
@@ -1366,20 +1447,25 @@ function openSaleForm(date, sale) {
       if (submitter && submitter.value === 'again') setTimeout(() => openSaleForm(record.date), 0);
     });
 
+  const product = () => company.products.find(p => p.id === form.elements.productId.value);
+  const unitNow = () => (product() ? unitPrice(product(), form.elements.date.value, form.elements.priceTypeId.value) : null);
+  // Hint: registered unit price and, for methods with a fee, the net amount
+  const updateHint = () => {
+    const price = unitNow();
+    const fee = feeOf(company, form.elements.method.value);
+    const parts = [price === null ? 'Sem preço cadastrado: informe o valor.' : `Preço unitário ${fmtMoney(price)}`];
+    if (fee > 0) parts.push(`Taxa ${fmtRate(fee * 100)}: líquido ${fmtMoney(parseMoney(form.elements.value.value) * (1 - fee))}`);
+    form.querySelector('#price-hint').textContent = parts.join(' · ');
+  };
   // Changing product, quantity, price type or date recalculates the value from the registered price
   const refresh = () => {
-    const product = company.products.find(p => p.id === form.elements.productId.value);
-    const price = product ? unitPrice(product, form.elements.date.value, form.elements.priceTypeId.value) : null;
-    form.querySelector('#price-hint').textContent = price === null
-      ? 'Sem preço cadastrado: informe o valor.' : `Preço unitário ${fmtMoney(price)}`;
+    const price = unitNow();
     if (price !== null) form.elements.value.value = moneyInput(num(form.elements.qty.value) * price);
+    updateHint();
   };
   ['date', 'productId', 'qty', 'priceTypeId'].forEach(name => form.elements[name].addEventListener('input', refresh));
-  if (sale) {
-    form.querySelector('#price-hint').textContent = 'Mudar produto, quantidade ou tipo recalcula o valor.';
-  } else {
-    refresh();
-  }
+  ['value', 'method'].forEach(name => form.elements[name].addEventListener('input', updateHint));
+  if (sale) updateHint(); else refresh();
 }
 
 // Stock transfer with a partner (supplier or another company); both company sides are created together
@@ -1467,44 +1553,34 @@ function openCashValueDialog({ title, label, value, onSave }) {
     fd => { onSave(fd.get('value').trim() === '' ? null : parseMoney(fd.get('value'))); });
 }
 
-/* ========== Day form (manual stock adjustments and legacy days) ========== */
+/* ========== Stock adjustment form (opening balances and non-sales movements) ========== */
 function readDay(company, fd) {
   const open = {};
   const values = {};
-  const extras = {};
   company.counters.forEach(c => { open[c.id] = num(fd.get('open_' + c.id)); });
-  company.entryTypes.forEach(t => { values[t.id] = num(fd.get('val_' + t.id)); });
-  company.priceTypes.forEach(t => { extras[t.id] = num(fd.get('ext_' + t.id)); });
-  return { open, values, extras };
+  stockTypes(company).forEach(t => { values[t.id] = num(fd.get('val_' + t.id)); });
+  return { open, values };
 }
 
 function updatePreview(form, company, product) {
   const d = readDay(company, new FormData(form));
   const date = form.elements.date.value;
-  const lines = effective(company, product, date);
-  // Preview shows the closing including the day's sales lines and movements
-  const values = { ...d.values };
-  Object.entries(lines.values).forEach(([id, n]) => {
-    const manual = lines.stored ? (lines.stored.values[id] || 0) : 0;
-    values[id] = (values[id] || 0) + (n - manual);
-  });
+  // Sales (cash register and old manual totals) stay as they are; the form only overrides stock types
+  const values = { ...effective(company, product, date).values, ...d.values };
   const close = calcClose(company, d.open, values, dayDelta(company, product, date));
   const parts = company.counters.map(c => `${c.name} ${close[c.id]}`);
   if (company.showTotal) parts.push(`Total ${sumCounters(company, close)}`);
-  const extrasTooMany = Object.values(d.extras).reduce((s, n) => s + n, 0) > soldUnits(company, { values: d.values });
   const box = form.querySelector('#preview');
-  box.textContent = 'Fechamento: ' + parts.join(' · ') + (extrasTooMany ? ' · ⚠ preços diferentes maiores que o total vendido' : '');
-  box.classList.toggle('neg', extrasTooMany || Object.values(close).some(v => v < 0));
+  box.textContent = 'Fechamento: ' + parts.join(' · ');
+  box.classList.toggle('neg', Object.values(close).some(v => v < 0));
 }
 
 function fillDayForm(form, company, product, date) {
   const saved = product.days[date];
   const open = (saved && saved.open) || priorClose(company, product, date) || {};
   const values = (saved && saved.values) || {};
-  const extras = (saved && saved.extras) || {};
   company.counters.forEach(c => { form.elements['open_' + c.id].value = open[c.id] || 0; });
-  company.entryTypes.forEach(t => { form.elements['val_' + t.id].value = values[t.id] || 0; });
-  company.priceTypes.forEach(t => { form.elements['ext_' + t.id].value = extras[t.id] || 0; });
+  stockTypes(company).forEach(t => { form.elements['val_' + t.id].value = values[t.id] || 0; });
   updatePreview(form, company, product);
 }
 
@@ -1512,11 +1588,15 @@ function saveDay(company, product, fd) {
   const date = fd.get('date');
   if (!date) return false;
   const d = readDay(company, fd);
+  const prev = product.days[date];
   const prior = priorClose(company, product, date);
   const sameAsPrior = prior && company.counters.every(c => d.open[c.id] === (prior[c.id] || 0));
-  const extras = Object.fromEntries(Object.entries(d.extras).filter(([, n]) => n > 0));
-  // null opening = follow the previous closing automatically
-  product.days[date] = { values: d.values, extras, open: sameAsPrior ? null : d.open };
+  // Old manual sales values and extras are kept untouched; only the form's types are replaced
+  product.days[date] = {
+    values: { ...(prev ? prev.values : {}), ...d.values },
+    extras: prev && prev.extras ? prev.extras : {},
+    open: sameAsPrior ? null : d.open // null opening = follow the previous closing automatically
+  };
   commit();
 }
 
@@ -1526,14 +1606,10 @@ function openDayForm(date = today()) {
   const form = openDialog(`
     <form>
       <h2>Ajuste de estoque</h2>
-      <span class="muted">Vendas lançadas no Caixa são somadas automaticamente. Use estes campos para abertura, ajustes e dias antigos.</span>
+      <span class="muted">Vendas são lançadas no Caixa. Aqui ficam a abertura e os movimentos de estoque.</span>
       ${field('Data', 'date', date, 'type="date" required')}
       <div class="grid2">${company.counters.map(c => numField(`Abertura · ${c.name}`, 'open_' + c.id)).join('')}</div>
-      ${company.entryTypes.map(t => numField(t.name, 'val_' + t.id)).join('')}
-      ${company.priceTypes.length ? `
-        <strong>Vendas com preço diferente</strong>
-        <span class="muted">Quantas do total vendido manual tiveram outro preço (não alteram o estoque).</span>
-        ${company.priceTypes.map(t => numField(t.name, 'ext_' + t.id)).join('')}` : ''}
+      ${stockTypes(company).map(t => numField(t.name, 'val_' + t.id)).join('')}
       <div class="card preview" id="preview"></div>
       ${dialogButtons()}
     </form>`, fd => saveDay(company, product, fd));
@@ -1601,6 +1677,10 @@ function drawCaixa(doc, company, date) {
   d.sales.forEach(s => w.line(`${s.qty} x ${productName(company, s.productId)}${s.priceTypeId ? ' (' + ((company.priceTypes.find(t => t.id === s.priceTypeId) || {}).name || '') + ')' : ''} - ${s.method}${s.noReturn ? ' - sem vazio' : ''}`, pdfMoney(s.value)));
   w.line(`Total: ${d.units} un.`, pdfMoney(d.salesValue), true);
   Object.entries(d.byMethod).forEach(([m, v]) => w.line(`  ${m}${m === 'Fiado' ? ' (a receber)' : ''}`, pdfMoney(v)));
+  if (d.fees > 0) {
+    w.line('Taxas de pagamento', '-' + pdfMoney(d.fees));
+    w.line('Líquido das vendas', pdfMoney(d.salesValue - d.fees), true);
+  }
 
   if (d.receipts.length) {
     w.heading('Recebimentos avulsos');
@@ -1946,15 +2026,16 @@ function compareView() {
         <div class="row"><strong>${i + 1}. ${esc(r.company.name)}</strong><span class="${v < 0 ? 'down' : ''}">${show(v)}</span></div>
         <div class="hbar"><i class="${v < 0 ? 'neg' : ''}" style="width:${(Math.abs(v ?? 0) / maxAbs) * 100}%"></i></div>
         <span class="muted">${f.units} un. · Receita ${fmtMoney(f.revenue)} · Produtos ${fmtMoney(f.cost)} · Fixos ${fmtMoney(f.fixed)}</span>
-        <span class="muted">Folha ${fmtMoney(f.payroll)} · Gastos ${fmtMoney(f.expenses)} · Lucro ${fmtMoney(f.profit)} · Margem ${pctPlain(f.margin)}</span>
+        <span class="muted">Folha ${fmtMoney(f.payroll)} · Gastos ${fmtMoney(f.expenses)} · Taxas ${fmtMoney(f.fees)}</span>
+        <span class="muted">Lucro ${fmtMoney(f.profit)} · Margem ${pctPlain(f.margin)}</span>
         ${missingNote(f)}
       </div>`;
   }).join('') || '<p class="muted">Nenhuma empresa.</p>';
 
   const total = rows.reduce((t, r) => ({
     units: t.units + r.f.units, revenue: t.revenue + r.f.revenue, cost: t.cost + r.f.cost, fixed: t.fixed + r.f.fixed,
-    payroll: t.payroll + r.f.payroll, expenses: t.expenses + r.f.expenses, profit: t.profit + r.f.profit
-  }), { units: 0, revenue: 0, cost: 0, fixed: 0, payroll: 0, expenses: 0, profit: 0 });
+    payroll: t.payroll + r.f.payroll, expenses: t.expenses + r.f.expenses, fees: t.fees + r.f.fees, profit: t.profit + r.f.profit
+  }), { units: 0, revenue: 0, cost: 0, fixed: 0, payroll: 0, expenses: 0, fees: 0, profit: 0 });
 
   return {
     title: 'Comparar empresas', back: true,
@@ -1967,7 +2048,7 @@ function compareView() {
       <div class="card">
         <strong>Total de todas as empresas</strong>
         <span class="muted">${total.units} un. · Receita ${fmtMoney(total.revenue)} · Produtos ${fmtMoney(total.cost)} · Fixos ${fmtMoney(total.fixed)}</span>
-        <span class="muted">Folha ${fmtMoney(total.payroll)} · Gastos ${fmtMoney(total.expenses)}</span>
+        <span class="muted">Folha ${fmtMoney(total.payroll)} · Gastos ${fmtMoney(total.expenses)} · Taxas ${fmtMoney(total.fees)}</span>
         ${signed(total.profit, `${total.profit >= 0 ? 'Lucro' : 'Prejuízo'} ${fmtMoney(total.profit)}`)}
       </div>`
   };
@@ -2000,6 +2081,9 @@ function cashTab(company) {
   )).join('') || '<span class="muted">Nenhuma venda.</span>';
   const methodRows = Object.entries(d.byMethod)
     .map(([m, v]) => kv(esc(m) + (m === 'Fiado' ? ' (a receber)' : ''), fmtMoney(v))).join('');
+  const feeRows = d.fees > 0
+    ? kv('Taxas de pagamento', `−${fmtMoney(d.fees)}`) + kv('Líquido das vendas', fmtMoney(d.salesValue - d.fees), 'sum')
+    : '';
 
   const depositRows = d.deposits.map(x => listRow(esc(x.note || 'Depósito'), '', fmtMoney(x.value), miniBtn('delete-deposit', x.id, '×', 'danger')))
     .join('') || '<span class="muted">Nenhum depósito.</span>';
@@ -2035,7 +2119,7 @@ function cashTab(company) {
       <input type="date" data-filter="cashDate" value="${nav.cashDate}">
       <button data-action="cash-next">›</button>
     </div>
-    ${section('Vendas', `${d.units} un. · ${fmtMoney(d.salesValue)}`, saleRows + methodRows, '<button class="primary" data-action="add-sale">+ Venda</button>')}
+    ${section('Vendas', `${d.units} un. · ${fmtMoney(d.salesValue)}`, saleRows + methodRows + feeRows, '<button class="primary" data-action="add-sale">+ Venda</button>')}
     ${section('Despesas do dia', fmtMoney(sumBy(d.expenses, x => x.value)), expenseRows, '<button data-action="add-expense">+ Despesa</button>')}
     ${section('Depósitos', fmtMoney(sumBy(d.deposits, x => x.value)), depositRows, '<button data-action="add-deposit">+ Depósito</button>')}
     ${section('Recebimentos avulsos', fmtMoney(sumBy(d.receipts, x => x.value)), receiptRows || '<span class="muted">Ex.: fiado recebido.</span>', '<button data-action="add-receipt">+ Recebimento</button>')}
@@ -2150,9 +2234,11 @@ function financeTab(company) {
     stat('Fixos centrais (rateio)', fmtMoney(f.fixed), '<span class="muted">pelo volume do mês</span>'),
     stat('Folha (funcionários)', fmtMoney(f.payroll)),
     stat('Gastos avulsos', fmtMoney(f.expenses)),
-    stat(f.profit >= 0 ? 'Lucro' : 'Prejuízo', signed(f.profit, fmtMoney(f.profit)), `<span class="muted">Margem ${pctPlain(f.margin)}</span>`),
-    stat('Recebido', fmtMoney(f.received)),
-    stat('A receber', fmtMoney(f.toReceive), '<span class="muted">receita − recebido</span>')
+    stat('Taxas de pagamento', fmtMoney(f.fees), '<span class="muted">descontadas do recebido</span>'),
+    stat(f.profit >= 0 ? 'Lucro' : 'Prejuízo', signed(f.profit, fmtMoney(f.profit))),
+    stat('Margem', pctPlain(f.margin)),
+    stat('Recebido (líquido)', fmtMoney(f.received)),
+    stat('A receber', fmtMoney(f.toReceive), '<span class="muted">receita − recebido − taxas</span>')
   ].join('');
 
   const monthRows = lastMonths(6).map(ym => {
@@ -2160,7 +2246,7 @@ function financeTab(company) {
     return { ym, f: financeFor(company, `${ym}-01`, end) };
   })
     .filter(r => r.f.units || r.f.expenses || r.f.received || r.f.payroll)
-    .map(r => `<tr><td>${fmtMonth(r.ym)}</td><td>${fmtDec(r.f.revenue)}</td><td>${fmtDec(r.f.cost + r.f.fixed)}</td><td>${fmtDec(r.f.payroll + r.f.expenses)}</td><td>${signed(r.f.profit, fmtDec(r.f.profit))}</td></tr>`).join('');
+    .map(r => `<tr><td>${fmtMonth(r.ym)}</td><td>${fmtDec(r.f.revenue)}</td><td>${fmtDec(r.f.cost + r.f.fixed + r.f.fees)}</td><td>${fmtDec(r.f.payroll + r.f.expenses)}</td><td>${signed(r.f.profit, fmtDec(r.f.profit))}</td></tr>`).join('');
 
   const entries = [
     ...company.receipts.map(r => ({ ...r, kind: 'receipt', label: r.method })),
@@ -2180,7 +2266,7 @@ function financeTab(company) {
     ${selectFilter('Período', 'finPeriod', PERIOD_OPTIONS, nav.finPeriod)}
     <div class="grid2">${stats}</div>
     ${missingNote(f)}
-    <div class="card"><strong>Formas de pagamento</strong>${breakdownTable(f.byMethod, 'Nenhum recebimento no período.')}</div>
+    <div class="card"><strong>Recebido por forma de pagamento (líquido)</strong>${breakdownTable(f.byMethod, 'Nenhum recebimento no período.')}</div>
     <div class="card"><strong>Gastos por categoria</strong>${breakdownTable(f.byCategory, 'Nenhum gasto no período.')}</div>
     <div class="card"><strong>Resultado por mês</strong>
       ${monthRows ? `<table class="tight"><tr><th>Mês</th><th>Receita</th><th>Custos</th><th>Folha+gastos</th><th>Lucro</th></tr>${monthRows}</table>` : '<span class="muted">Sem dados.</span>'}
@@ -2291,9 +2377,6 @@ function dayCard(company, r) {
     `${m.direction === 'in' ? 'Entrada' : 'Saída'} (${m.qty})`,
     { [m.counterId]: m.direction === 'in' ? m.qty : -m.qty }
   )).join('');
-  const extras = company.priceTypes
-    .filter(t => (r.eff.extras || {})[t.id] > 0)
-    .map(t => `${esc(t.name)} (${r.eff.extras[t.id]})`).join(' · ');
 
   return `
     <div class="card">
@@ -2311,7 +2394,6 @@ function dayCard(company, r) {
         <tr class="total"><td>Fechamento</td>${cells(r.close)}</tr>
       </table>
       ${r.eff.lines.length ? `<span class="muted">${r.eff.lines.length} venda(s) lançada(s) no Caixa</span>` : ''}
-      ${extras ? `<span class="muted">Preço diferente: ${extras}</span>` : ''}
     </div>`;
 }
 
@@ -2445,7 +2527,7 @@ const actions = {
   }),
   'add-receipt': () => openMoneyForm({
     title: 'Novo recebimento', date: formDate(), listKey: 'receipts', labelKey: 'method', labelText: 'Forma de pagamento',
-    suggestions: unique([...PAYMENT_METHODS, ...currentCompany().receipts.map(r => r.method)])
+    suggestions: methodNames(currentCompany())
   }),
   'delete-receipt'(d) {
     if (!confirm('Excluir este recebimento?')) return;
