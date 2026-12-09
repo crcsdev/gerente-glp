@@ -1,6 +1,6 @@
 // Network-first with cache fallback, so the app works offline and updates when online.
 // The PDF library is pre-cached (best effort) so exporting also works offline.
-const CACHE = 'inventory-v3';
+const CACHE = 'inventory-v10';
 const ASSETS = ['./', './index.html', './manifest.json'];
 const PDF_LIB = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
 
