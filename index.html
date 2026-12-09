@@ -191,11 +191,12 @@ const TEMPLATES = {
   }
 };
 
-// Payment methods every company starts with; cash and "Fiado" are locked (no fee, cannot be renamed)
+// Payment methods every company starts with; cash and "Fiado" are locked (no fee/surcharge, cannot be renamed)
+// fee = % charged by the method (deducted in finance); surcharge = R$ added to the unit price when paying with it
 const PAYMENT_METHODS = ['Dinheiro', 'Pix', 'Cartão', 'Fiado'];
 const LOCKED_METHODS = ['Dinheiro', 'Fiado'];
 function defaultMethods() {
-  return PAYMENT_METHODS.map(name => ({ id: uid(), name, fee: 0, locked: LOCKED_METHODS.includes(name) }));
+  return PAYMENT_METHODS.map(name => ({ id: uid(), name, fee: 0, surcharge: 0, locked: LOCKED_METHODS.includes(name) }));
 }
 
 // Deep copy of only the configurable part (counters, entry types, total flag, price types, payment methods)
@@ -205,7 +206,7 @@ const cloneConfig = src => JSON.parse(JSON.stringify({
 }));
 
 /* ========== Data migrations and repair ========== */
-const CURRENT_VERSION = 7;
+const CURRENT_VERSION = 8;
 
 // Legacy (v1) day with fixed gas fields -> generic day, same ids as the Gas template
 const legacyDay = e => ({
@@ -213,11 +214,11 @@ const legacyDay = e => ({
   values: { sold: e.sold || 0, noReturn: e.noReturn || 0, dropped: e.droppedFull || 0, picked: e.pickedEmpty || 0 }
 });
 
-// Default methods plus any other method name already used in sales or receipts (fee 0 until configured)
+// Default methods plus any other method name already used in sales or receipts (no fee until configured)
 function methodsFor(company) {
   const extra = unique([...(company.sales || []), ...(company.receipts || [])].map(x => x.method))
     .filter(name => name && !PAYMENT_METHODS.includes(name));
-  return [...defaultMethods(), ...extra.map(name => ({ id: uid(), name, fee: 0 }))];
+  return [...defaultMethods(), ...extra.map(name => ({ id: uid(), name, fee: 0, surcharge: 0 }))];
 }
 
 // MIGRATIONS[n] upgrades version n+1 data to version n+2 (v1 data has no version field)
@@ -283,6 +284,15 @@ const MIGRATIONS = [
     ...data,
     version: 7,
     companies: data.companies.map(c => ({ ...c, paymentMethods: c.paymentMethods || methodsFor(c) }))
+  }),
+  // v7 -> v8: per-unit surcharge on payment methods (sales can also have split payments, stored per sale)
+  data => ({
+    ...data,
+    version: 8,
+    companies: data.companies.map(c => ({
+      ...c,
+      paymentMethods: c.paymentMethods.map(m => ({ surcharge: 0, ...m }))
+    }))
   })
 ];
 
@@ -309,6 +319,7 @@ function normalizeCompany(c) {
     fix(!Array.isArray(c[key]), () => { c[key] = []; }));
   ['cashCounts', 'cashOpen'].forEach(key => fix(!isMap(c[key]), () => { c[key] = {}; }));
   fix(!Array.isArray(c.paymentMethods), () => { c.paymentMethods = methodsFor(c); });
+  c.paymentMethods.forEach(m => fix(typeof m.surcharge !== 'number', () => { m.surcharge = 0; }));
   fix(typeof c.showTotal !== 'boolean', () => { c.showTotal = !!(TEMPLATES[c.template] || {}).showTotal; });
   c.entryTypes.forEach(t => fix(!t.effects, () => { t.effects = {}; }));
   c.employees.forEach(emp => {
@@ -346,12 +357,14 @@ function normalizeState(data) {
 /* ========== State and navigation ========== */
 // state: { version, catalog[{ id, name, costs[{ id, from, components[{ id, name, value }] }] }],
 //          fixedMonthly[{ id, name, versions[{ id, from, value }] }], fixedOnce[{ id, month, name, value }], companies[] }
-// company: { counters[], entryTypes[], showTotal, priceTypes[{ id, name }], paymentMethods[{ id, name, fee (%), locked? }],
+// company: { counters[], entryTypes[], showTotal, priceTypes[{ id, name }],
+//            paymentMethods[{ id, name, fee (%), surcharge (R$ per unit), locked? }],
 //            details[], employees[], sales[], deposits[], receipts[], expenses[], moves[],
 //            cashCounts{ date: value }, cashOpen{ date: value },
 //            products[{ catalogId, prices[{ id, from, value, special{ typeId: value } }],
 //                       days{ date: { open, values, extras{ typeId: qty } } } }] }
-// sale: { id, date, productId, qty, priceTypeId, method, value, noReturn }   (value = amount charged, before the method fee)
+// sale: { id, date, productId, qty, priceTypeId, method, value, noReturn, payments?: [{ method, value }] }
+//       value = total charged (before fees); payments is only present for split payments (value = their sum)
 // deposit: { id, date, value, note }   receipt: { id, date, method, value, note }
 // expense: { id, date, category, method?, value, note }
 // move: { id, date, productId, text, direction?: 'in'|'out', counterId?, qty?, partner?: 'supplier'|companyId, transferId? }
@@ -381,6 +394,7 @@ const ONCE_SUGGESTIONS = ['Manutenção', 'Combustível', 'Multa', 'Outros'];
 const EXPENSE_METHODS = ['Dinheiro', 'Pix', 'Cartão'];
 const EXPENSE_CATEGORIES = ['Manutenção', 'Combustível', 'Impostos', 'Outros'];
 const COST_SUGGESTIONS = ['Compra', 'Frete', 'Combustível', 'Pedágio'];
+const NEW_METHOD = '__new__'; // select value that reveals a text box for a brand-new payment method
 const JSPDF_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -445,13 +459,27 @@ const moveItem = (list, i, dir) => {
   [list[i], list[j]] = [list[j], list[i]];
 };
 
+/* --- Payment methods --- */
 // Payment method fee as a fraction (e.g. 3% -> 0.03); unknown methods have no fee
 const feeOf = (company, method) => {
   const m = company.paymentMethods.find(x => x.name === method);
   return m ? (m.fee || 0) / 100 : 0;
 };
+// R$ added to each unit's price when paying with the method
+const surchargeOf = (company, method) => {
+  const m = company.paymentMethods.find(x => x.name === method);
+  return m ? m.surcharge || 0 : 0;
+};
+// A sale's payments: the split list, or the single method/value of a normal sale
+const salePayments = s => (s.payments && s.payments.length ? s.payments : [{ method: s.method, value: s.value }]);
+const payLabel = (s, money = fmtMoney) => {
+  const parts = salePayments(s);
+  return parts.length > 1 ? parts.map(p => `${p.method} ${money(p.value)}`).join(' + ') : parts[0].method;
+};
 const methodNames = company => unique([
-  ...company.paymentMethods.map(m => m.name), ...company.sales.map(s => s.method), ...company.receipts.map(r => r.method)
+  ...company.paymentMethods.map(m => m.name),
+  ...company.sales.flatMap(s => salePayments(s).map(p => p.method)),
+  ...company.receipts.map(r => r.method)
 ]);
 
 // Sales types come from the cash register; the stock adjustment form only handles the other types
@@ -756,7 +784,7 @@ function financeFor(company, from, to) {
   }));
   f.payroll = payrollFor(company, from, to);
   const inRange = x => x.date >= from && x.date <= to;
-  // Money received is net of the method fee; the fee itself is a cost line
+  // Money received is net of the method fee; the fee itself is a cost line. Fiado is not received yet.
   const addReceived = (method, value) => {
     const fee = value * feeOf(company, method);
     f.fees += fee;
@@ -764,7 +792,9 @@ function financeFor(company, from, to) {
     f.byMethod[method] = (f.byMethod[method] || 0) + value - fee;
   };
   company.receipts.filter(inRange).forEach(r => addReceived(r.method, r.value));
-  company.sales.filter(s => inRange(s) && s.method !== 'Fiado').forEach(s => addReceived(s.method, s.value));
+  company.sales.filter(inRange).forEach(s => salePayments(s).forEach(p => {
+    if (p.method !== 'Fiado') addReceived(p.method, p.value);
+  }));
   company.expenses.filter(inRange).forEach(x => {
     f.expenses += x.value;
     f.byCategory[x.category] = (f.byCategory[x.category] || 0) + x.value;
@@ -794,7 +824,9 @@ function cashTimeline(company, extraDate) {
   let prev = 0;
   dates.forEach(date => {
     const open = company.cashOpen[date] ?? prev;
-    const salesCash = total(company.sales, date, s => isCash(s.method));
+    // Only the cash part of a (possibly split) sale goes into the drawer
+    const salesCash = sumBy(company.sales.filter(s => s.date === date),
+      s => sumBy(salePayments(s).filter(p => isCash(p.method)), p => p.value));
     const receiptsCash = total(company.receipts, date, r => isCash(r.method));
     const deposits = total(company.deposits, date);
     const expensesCash = total(company.expenses, date, x => isCash(x.method));
@@ -812,7 +844,7 @@ function cashDay(company, date) {
   const on = list => list.filter(x => x.date === date);
   const sales = on(company.sales);
   const byMethod = {};
-  sales.forEach(s => { byMethod[s.method] = (byMethod[s.method] || 0) + s.value; });
+  sales.forEach(s => salePayments(s).forEach(p => { byMethod[p.method] = (byMethod[p.method] || 0) + p.value; }));
   const stock = company.products.map(product => {
     const rows = timeline(company, product).filter(r => r.date <= date);
     return { product, close: rows.length ? rows[rows.length - 1].close : null };
@@ -821,7 +853,7 @@ function cashDay(company, date) {
     date, sales, byMethod, stock,
     units: sumBy(sales, s => s.qty),
     salesValue: sumBy(sales, s => s.value),
-    fees: sumBy(sales, s => s.value * feeOf(company, s.method)),
+    fees: sumBy(sales, s => sumBy(salePayments(s), p => p.value * feeOf(company, p.method))),
     deposits: on(company.deposits),
     expenses: on(company.expenses),
     receipts: on(company.receipts),
@@ -994,14 +1026,15 @@ const configView = d => `
       <button type="button" class="mini danger" data-cfg="del-ptype" data-i="${i}">×</button>
     </div>`).join('')}
   <button type="button" data-cfg="add-ptype">+ Tipo de preço</button>
-  <strong>Formas de pagamento e taxas</strong>
-  <span class="muted">A taxa (%) é descontada do valor cobrado antes de contar no financeiro.</span>
+  <strong>Formas de pagamento, taxas e acréscimos</strong>
+  <span class="muted">Taxa (%): descontada do valor cobrado antes de contar no financeiro. Acréscimo: valor somado ao preço de cada unidade ao pagar com a forma (ex.: cartão +R$ 5,00).</span>
   ${d.paymentMethods.map((m, i) => (m.locked
-    ? `<div class="row"><span>${esc(m.name)}</span><span class="muted">sem taxa</span></div>`
+    ? `<div class="row"><span>${esc(m.name)}</span><span class="muted">sem taxa nem acréscimo</span></div>`
     : `<div class="card">
+        ${field('Nome', 'pm' + i, m.name, 'required')}
         <div class="grid2">
-          ${field('Nome', 'pm' + i, m.name, 'required')}
           ${field('Taxa (%)', 'pf' + i, m.fee ? String(m.fee).replace('.', ',') : '', 'inputmode="decimal" placeholder="0"')}
+          ${moneyField('Acréscimo (R$/un.)', 'pa' + i, moneyInput(m.surcharge), 'placeholder="0"')}
         </div>
         <button type="button" class="danger" data-cfg="del-method" data-i="${i}">Remover</button>
       </div>`)).join('')}
@@ -1017,6 +1050,7 @@ function syncConfig(draft, form) {
     m.name = (fd.get('pm' + i) || '').trim();
     const fee = parseFloat(String(fd.get('pf' + i) || '').replace(',', '.'));
     m.fee = Number.isFinite(fee) ? Math.min(Math.max(fee, 0), 100) : 0;
+    m.surcharge = parseMoney(fd.get('pa' + i) || '');
   });
   draft.entryTypes.forEach((t, i) => {
     t.name = (fd.get('t' + i) || '').trim();
@@ -1044,7 +1078,7 @@ const CONFIG_OPS = {
   'down-type': (d, i) => moveItem(d.entryTypes, i, 1),
   'add-ptype': d => d.priceTypes.push({ id: uid(), name: '' }),
   'del-ptype': (d, i) => d.priceTypes.splice(i, 1),
-  'add-method': d => d.paymentMethods.push({ id: uid(), name: '', fee: 0 }),
+  'add-method': d => d.paymentMethods.push({ id: uid(), name: '', fee: 0, surcharge: 0 }),
   'del-method': (d, i) => { if (!d.paymentMethods[i].locked) d.paymentMethods.splice(i, 1); }
 };
 
@@ -1403,15 +1437,18 @@ function openMoneyForm({ title, date, listKey, labelKey, labelText, suggestions 
     });
 }
 
-// One sale line; the value (amount charged) follows quantity x price until you type it manually
+// One sale line. The charged value follows quantity x (price + method surcharge) until typed manually;
+// "+ Dividir pagamento" splits it across several methods (e.g. part cash, part Pix).
 function openSaleForm(date, sale) {
   const company = currentCompany();
   if (!company.products.length) { alert('Cadastre um produto antes de lançar vendas.'); return; }
   const defaults = sale || {
-    date, productId: nav.sale.productId || company.products[0].id, qty: 1, priceTypeId: '',
-    method: nav.sale.method || 'Dinheiro', value: 0, noReturn: false
+    date, productId: nav.sale.productId || company.products[0].id, qty: 1, priceTypeId: '', noReturn: false
   };
+  let rows = (sale ? salePayments(sale) : [{ method: nav.sale.method || 'Dinheiro', value: 0 }])
+    .map(p => ({ method: p.method, value: moneyInput(p.value), newName: '' }));
   const hasNoReturn = company.entryTypes.some(t => t.id === 'noReturn');
+
   const form = openDialog(`
     <form>
       <h2>${sale ? 'Editar venda' : 'Nova venda'}</h2>
@@ -1421,10 +1458,8 @@ function openSaleForm(date, sale) {
         ${numField('Quantidade', 'qty', defaults.qty)}
         <label>Tipo de preço<select name="priceTypeId">${options([['', 'Geral'], ...company.priceTypes.map(t => [t.id, t.name])], defaults.priceTypeId)}</select></label>
       </div>
-      <div class="grid2">
-        <label>Pagamento<select name="method">${options(methodNames(company).map(m => [m, m]), defaults.method)}</select></label>
-        ${moneyField('Valor cobrado (R$)', 'value', moneyInput(defaults.value), 'required')}
-      </div>
+      <div id="pay-rows"></div>
+      <button type="button" class="mini" data-pay="add">+ Dividir pagamento</button>
       ${hasNoReturn ? `<label class="check"><input type="checkbox" name="noReturn" ${defaults.noReturn ? 'checked' : ''}> Sem retorno de vazio</label>` : ''}
       <span class="muted" id="price-hint"></span>
       <div class="btns">
@@ -1435,12 +1470,26 @@ function openSaleForm(date, sale) {
     </form>`, (fd, submitter) => {
       const qty = num(fd.get('qty'));
       if (!qty) return false;
+      const payments = [];
+      for (let i = 0; i < rows.length; i++) {
+        let method = fd.get('pm' + i);
+        if (method === NEW_METHOD) method = (fd.get('pn' + i) || '').trim();
+        if (!method) { alert('Informe o nome da nova forma de pagamento.'); return false; }
+        payments.push({ method, value: parseMoney(fd.get('pv' + i)) });
+      }
+      // Methods typed on the spot become regular methods of the company (fee and surcharge 0 until configured)
+      payments.forEach(p => {
+        if (!company.paymentMethods.some(m => m.name === p.method)) {
+          company.paymentMethods.push({ id: uid(), name: p.method, fee: 0, surcharge: 0 });
+        }
+      });
       const record = {
         id: sale ? sale.id : uid(), date: fd.get('date'), productId: fd.get('productId'), qty,
-        priceTypeId: fd.get('priceTypeId') || '', method: fd.get('method'),
-        value: parseMoney(fd.get('value')), noReturn: fd.get('noReturn') === 'on'
+        priceTypeId: fd.get('priceTypeId') || '', method: payments[0].method,
+        value: sumBy(payments, p => p.value), noReturn: fd.get('noReturn') === 'on'
       };
-      if (sale) Object.assign(sale, record); else company.sales.push(record);
+      if (payments.length > 1) record.payments = payments;
+      if (sale) { delete sale.payments; Object.assign(sale, record); } else company.sales.push(record);
       nav.sale = { productId: record.productId, method: record.method };
       nav.cashDate = record.date;
       commit();
@@ -1449,22 +1498,81 @@ function openSaleForm(date, sale) {
 
   const product = () => company.products.find(p => p.id === form.elements.productId.value);
   const unitNow = () => (product() ? unitPrice(product(), form.elements.date.value, form.elements.priceTypeId.value) : null);
-  // Hint: registered unit price and, for methods with a fee, the net amount
+  const methodOf = i => {
+    const method = form.elements['pm' + i].value;
+    return method === NEW_METHOD ? (form.elements['pn' + i].value || '').trim() : method;
+  };
+  const valueOf = i => parseMoney(form.elements['pv' + i].value);
+
+  // Payment rows are re-rendered when added/removed; typed values are kept in `rows`
+  const syncRows = () => {
+    rows = rows.map((_, i) => ({
+      method: form.elements['pm' + i].value, value: form.elements['pv' + i].value, newName: form.elements['pn' + i].value
+    }));
+  };
+  const renderRows = () => {
+    form.querySelector('#pay-rows').innerHTML = rows.map((r, i) => `
+      <div class="card">
+        <div class="grid2">
+          <label>Pagamento<select name="pm${i}">${options([
+            ...unique([...methodNames(company), r.method]).filter(m => m !== NEW_METHOD).map(m => [m, m]),
+            [NEW_METHOD, 'Outra forma…']
+          ], r.method)}</select></label>
+          ${moneyField(rows.length > 1 ? 'Valor (R$)' : 'Valor cobrado (R$)', 'pv' + i, r.value)}
+        </div>
+        <input name="pn${i}" value="${esc(r.newName)}" placeholder="Nome da nova forma de pagamento" ${r.method === NEW_METHOD ? '' : 'hidden'}>
+        ${rows.length > 1 ? `<button type="button" class="mini danger" data-pay="del" data-i="${i}">Remover</button>` : ''}
+      </div>`).join('');
+  };
+
+  // Hint: table price, surcharge, total charged and, for methods with a fee, the net amount
   const updateHint = () => {
     const price = unitNow();
-    const fee = feeOf(company, form.elements.method.value);
-    const parts = [price === null ? 'Sem preço cadastrado: informe o valor.' : `Preço unitário ${fmtMoney(price)}`];
-    if (fee > 0) parts.push(`Taxa ${fmtRate(fee * 100)}: líquido ${fmtMoney(parseMoney(form.elements.value.value) * (1 - fee))}`);
+    const qty = num(form.elements.qty.value);
+    const parts = [];
+    if (price === null) {
+      parts.push('Sem preço cadastrado: informe o valor.');
+    } else {
+      parts.push(`Tabela ${fmtMoney(price)} × ${qty} = ${fmtMoney(price * qty)}`);
+      const surcharge = rows.length === 1 ? surchargeOf(company, methodOf(0)) : 0;
+      if (surcharge > 0) parts.push(`acréscimo ${fmtMoney(surcharge)}/un.`);
+    }
+    let total = 0;
+    let fees = 0;
+    rows.forEach((_, i) => { total += valueOf(i); fees += valueOf(i) * feeOf(company, methodOf(i)); });
+    parts.push(`Total cobrado ${fmtMoney(total)}`);
+    if (fees > 0) parts.push(`taxas ${fmtMoney(fees)} · líquido ${fmtMoney(total - fees)}`);
     form.querySelector('#price-hint').textContent = parts.join(' · ');
   };
-  // Changing product, quantity, price type or date recalculates the value from the registered price
+  // With a single payment, the value follows the registered price plus the method surcharge
   const refresh = () => {
     const price = unitNow();
-    if (price !== null) form.elements.value.value = moneyInput(num(form.elements.qty.value) * price);
+    if (price !== null && rows.length === 1) {
+      form.elements.pv0.value = moneyInput(num(form.elements.qty.value) * (price + surchargeOf(company, methodOf(0))));
+    }
     updateHint();
   };
-  ['date', 'productId', 'qty', 'priceTypeId'].forEach(name => form.elements[name].addEventListener('input', refresh));
-  ['value', 'method'].forEach(name => form.elements[name].addEventListener('input', updateHint));
+
+  form.addEventListener('click', e => {
+    const btn = e.target.closest('[data-pay]');
+    if (!btn) return;
+    syncRows();
+    if (btn.dataset.pay === 'add') rows.push({ method: 'Dinheiro', value: '', newName: '' });
+    else rows.splice(Number(btn.dataset.i), 1);
+    renderRows();
+    refresh();
+  });
+  form.addEventListener('change', e => {
+    if (!/^pm\d+$/.test(e.target.name)) return;
+    form.elements['pn' + e.target.name.slice(2)].hidden = e.target.value !== NEW_METHOD;
+    refresh();
+  });
+  form.addEventListener('input', e => {
+    if (['date', 'productId', 'qty', 'priceTypeId'].includes(e.target.name)) refresh();
+    else if (/^(pv|pn)\d+$/.test(e.target.name)) updateHint();
+  });
+
+  renderRows();
   if (sale) updateHint(); else refresh();
 }
 
@@ -1674,7 +1782,7 @@ function drawCaixa(doc, company, date) {
 
   w.heading('Vendas');
   if (!d.sales.length) w.line('Nenhuma venda.');
-  d.sales.forEach(s => w.line(`${s.qty} x ${productName(company, s.productId)}${s.priceTypeId ? ' (' + ((company.priceTypes.find(t => t.id === s.priceTypeId) || {}).name || '') + ')' : ''} - ${s.method}${s.noReturn ? ' - sem vazio' : ''}`, pdfMoney(s.value)));
+  d.sales.forEach(s => w.line(`${s.qty} x ${productName(company, s.productId)}${s.priceTypeId ? ' (' + ((company.priceTypes.find(t => t.id === s.priceTypeId) || {}).name || '') + ')' : ''} - ${payLabel(s, pdfMoney)}${s.noReturn ? ' - sem vazio' : ''}`, pdfMoney(s.value)));
   w.line(`Total: ${d.units} un.`, pdfMoney(d.salesValue), true);
   Object.entries(d.byMethod).forEach(([m, v]) => w.line(`  ${m}${m === 'Fiado' ? ' (a receber)' : ''}`, pdfMoney(v)));
   if (d.fees > 0) {
@@ -2076,7 +2184,7 @@ function cashTab(company) {
   const c = d.cash;
 
   const saleRows = d.sales.map(s => listRow(
-    esc(saleLabel(company, s)), `${esc(s.method)}${s.noReturn ? ' · sem vazio' : ''}`, fmtMoney(s.value),
+    esc(saleLabel(company, s)), `${esc(payLabel(s))}${s.noReturn ? ' · sem vazio' : ''}`, fmtMoney(s.value),
     miniBtn('edit-sale', s.id, 'Editar') + miniBtn('delete-sale', s.id, '×', 'danger')
   )).join('') || '<span class="muted">Nenhuma venda.</span>';
   const methodRows = Object.entries(d.byMethod)
