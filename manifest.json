@@ -1,6 +1,6 @@
 {
-  "name": "INVENTORY",
-  "short_name": "INVENTORY",
+  "name": "Gerente GLP",
+  "short_name": "Gerente GLP",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
