@@ -6,12 +6,12 @@
 <meta name="theme-color" content="#0f766e">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="INVENTORY">
+<meta name="apple-mobile-web-app-title" content="Gerente GLP">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
 <link rel="apple-touch-icon" href="apple-icon.png">
-<title>INVENTORY</title>
+<title>Gerente GLP</title>
 <style>
   :root {
     --bg: #f4f6f8; --card: #fff; --ink: #1f2933; --muted: #6b7785;
@@ -101,6 +101,8 @@
 
 <script>
 'use strict';
+
+const APP_NAME = 'Gerente GLP';
 
 /* ========== Storage (IndexedDB, key-value store) ========== */
 const Store = {
@@ -1116,25 +1118,37 @@ const cleanDetails = items => items
   .filter(item => item.label || item.value)
   .map(item => ({ ...item, label: item.label || 'Dado' }));
 
+// Company name plus any number of label/value details (CNPJ, phone...)
 const detailsView = d => `
   <h2>Dados da empresa</h2>
-  ${detailRows(d, 'l', 'v', 'detail-labels', 'del')}
+  ${field('Nome da empresa', 'name', d.name, 'required')}
+  ${detailRows(d.items, 'l', 'v', 'detail-labels', 'del')}
   ${datalist('detail-labels', DETAIL_SUGGESTIONS)}
   <button type="button" data-cfg="add">+ Dado</button>`;
 
 function openDetailsEditor(company) {
-  const draft = company.details.length
-    ? JSON.parse(JSON.stringify(company.details))
-    : [{ id: uid(), label: 'CNPJ', value: '' }];
   openDraftDialog({
-    draft,
-    view: detailsView,
-    sync: (d, form) => readDetails(new FormData(form), d, 'l', 'v'),
-    ops: {
-      add: d => d.push({ id: uid(), label: '', value: '' }),
-      del: (d, i) => d.splice(i, 1)
+    draft: {
+      name: company.name,
+      items: company.details.length
+        ? JSON.parse(JSON.stringify(company.details))
+        : [{ id: uid(), label: 'CNPJ', value: '' }]
     },
-    onSave: d => { company.details = cleanDetails(d); commit(); }
+    view: detailsView,
+    sync: (d, form) => {
+      const fd = new FormData(form);
+      d.name = (fd.get('name') || '').trim();
+      readDetails(fd, d.items, 'l', 'v');
+    },
+    ops: {
+      add: d => d.items.push({ id: uid(), label: '', value: '' }),
+      del: (d, i) => d.items.splice(i, 1)
+    },
+    onSave: d => {
+      if (d.name) company.name = d.name; // an empty name keeps the current one
+      company.details = cleanDetails(d.items);
+      commit();
+    }
   });
 }
 
@@ -1917,7 +1931,7 @@ function exportBackup() {
   const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `inventory-backup-${today()}.json`;
+  a.download = `gerente-glp-backup-${today()}.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
@@ -2012,7 +2026,7 @@ function companiesView() {
       <span class="muted">${(c.products || []).length} produto(s)</span>
     </button>`).join('') || '<p class="muted">Nenhuma empresa. Adicione a primeira.</p>';
   return {
-    title: 'INVENTORY', back: false,
+    title: APP_NAME, back: false,
     html: `${items}
       <button class="primary" data-action="add-company">+ Empresa</button>
       <div class="btns">
