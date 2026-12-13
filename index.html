@@ -53,8 +53,9 @@
   .muted { color: var(--muted); font-size: .9rem; }
   .up { color: var(--ok); font-weight: 600; }
   .down { color: var(--danger); font-weight: 600; }
-  .tabs { display: flex; gap: 6px; overflow-x: auto; }
-  .tabs button { flex: 1 0 auto; white-space: nowrap; padding: 10px 8px; font-size: .85rem; }
+  /* All tabs visible at once: three per row */
+  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .tabs button { padding: 10px 4px; font-size: .85rem; }
   .tabs .on { background: var(--brand); color: #fff; border-color: var(--brand); }
 
   table { width: 100%; border-collapse: collapse; font-size: .95rem; }
@@ -208,7 +209,7 @@ const cloneConfig = src => JSON.parse(JSON.stringify({
 }));
 
 /* ========== Data migrations and repair ========== */
-const CURRENT_VERSION = 8;
+const CURRENT_VERSION = 9;
 
 // Legacy (v1) day with fixed gas fields -> generic day, same ids as the Gas template
 const legacyDay = e => ({
@@ -295,6 +296,12 @@ const MIGRATIONS = [
       ...c,
       paymentMethods: c.paymentMethods.map(m => ({ surcharge: 0, ...m }))
     }))
+  }),
+  // v8 -> v9: daily production per employee
+  data => ({
+    ...data,
+    version: 9,
+    companies: data.companies.map(c => ({ ...c, work: c.work || [] }))
   })
 ];
 
@@ -317,7 +324,7 @@ function normalizeCompany(c) {
   fix(!Array.isArray(c.counters) || !Array.isArray(c.entryTypes),
     () => Object.assign(c, { template: c.template || 'gas' }, cloneConfig(TEMPLATES.gas)));
   fix(!c.id, () => { c.id = uid(); });
-  ['moves', 'details', 'products', 'receipts', 'expenses', 'employees', 'priceTypes', 'sales', 'deposits'].forEach(key =>
+  ['moves', 'details', 'products', 'receipts', 'expenses', 'employees', 'priceTypes', 'sales', 'deposits', 'work'].forEach(key =>
     fix(!Array.isArray(c[key]), () => { c[key] = []; }));
   ['cashCounts', 'cashOpen'].forEach(key => fix(!isMap(c[key]), () => { c[key] = {}; }));
   fix(!Array.isArray(c.paymentMethods), () => { c.paymentMethods = methodsFor(c); });
@@ -361,7 +368,7 @@ function normalizeState(data) {
 //          fixedMonthly[{ id, name, versions[{ id, from, value }] }], fixedOnce[{ id, month, name, value }], companies[] }
 // company: { counters[], entryTypes[], showTotal, priceTypes[{ id, name }],
 //            paymentMethods[{ id, name, fee (%), surcharge (R$ per unit), locked? }],
-//            details[], employees[], sales[], deposits[], receipts[], expenses[], moves[],
+//            details[], employees[], work[], sales[], deposits[], receipts[], expenses[], moves[],
 //            cashCounts{ date: value }, cashOpen{ date: value },
 //            products[{ catalogId, prices[{ id, from, value, special{ typeId: value } }],
 //                       days{ date: { open, values, extras{ typeId: qty } } } }] }
@@ -370,11 +377,13 @@ function normalizeState(data) {
 // deposit: { id, date, value, note }   receipt: { id, date, method, value, note }
 // expense: { id, date, category, method?, value, note }
 // move: { id, date, productId, text, direction?: 'in'|'out', counterId?, qty?, partner?: 'supplier'|companyId, transferId? }
+//       one transfer (trip) = several moves sharing a transferId (one per product and counter)
+// work: { id, date, employeeId, qty }   (how many each employee did on a day; summed per month)
 // employee: { id, name, role, start, end, salaries[{ id, from, value }], details[{ id, label, value }] }
 let state = { version: CURRENT_VERSION, catalog: [], fixedMonthly: [], fixedOnce: [], companies: [] };
 const nav = {
   screen: 'companies', cid: null, pid: null, catId: null, tab: 'cash', detailsOpen: false,
-  cashDate: '',                   // day shown in the cash tab
+  cashDate: '', teamMonth: '',    // day shown in the cash tab / month shown in the team tab
   sale: { productId: '', method: '' }, // last sale defaults (memory only)
   from: '', to: '',               // movements date filter
   metricProduct: '', period: 30,  // metrics filters
@@ -448,6 +457,7 @@ const currentProduct = () => currentCompany().products.find(p => p.id === nav.pi
 const currentCatalogItem = () => state.catalog.find(c => c.id === nav.catId);
 const counterName = (company, id) => (company.counters.find(c => c.id === id) || { name: '?' }).name;
 const productName = (company, id) => (company.products.find(p => p.id === id) || { name: '?' }).name;
+const employeeName = (company, id) => (company.employees.find(e => e.id === id) || { name: '?' }).name;
 const partnerName = id => (id === 'supplier' ? 'Fornecedor' : (state.companies.find(c => c.id === id) || { name: '?' }).name);
 const sumCounters = (company, obj) => company.counters.reduce((s, c) => s + (obj[c.id] || 0), 0);
 const unique = list => [...new Set(list)];
@@ -859,6 +869,7 @@ function cashDay(company, date) {
     deposits: on(company.deposits),
     expenses: on(company.expenses),
     receipts: on(company.receipts),
+    work: on(company.work),
     moves: company.moves.filter(m => m.date === date && m.direction && m.qty),
     cash: cashTimeline(company, date)[date]
   };
@@ -867,9 +878,21 @@ function cashDay(company, date) {
 // Dates that have any cash activity (used by the "all cashes" PDF)
 const cashDates = company => unique([
   ...company.sales.map(s => s.date), ...company.deposits.map(d => d.date), ...company.expenses.map(x => x.date),
-  ...company.receipts.map(r => r.date), ...company.moves.filter(m => m.direction && m.qty).map(m => m.date),
+  ...company.receipts.map(r => r.date), ...company.work.map(w => w.date),
+  ...company.moves.filter(m => m.direction && m.qty).map(m => m.date),
   ...Object.keys(company.cashCounts)
 ]).sort();
+
+// Per employee, how many they did in a month and on how many days: { employeeId: { qty, days } }
+function workByMonth(company, ym) {
+  const out = {};
+  company.work.filter(w => w.date.startsWith(ym)).forEach(w => {
+    const r = out[w.employeeId] ||= { qty: 0, days: 0 };
+    r.qty += w.qty;
+    r.days += 1;
+  });
+  return out;
+}
 
 const saleLabel = (company, s) =>
   `${s.qty} × ${productName(company, s.productId)}${s.priceTypeId ? ' · ' + ((company.priceTypes.find(t => t.id === s.priceTypeId) || {}).name || '') : ''}`;
@@ -975,7 +998,7 @@ function openCompanyForm() {
       const template = fd.get('template');
       const company = {
         id: uid(), name, template, ...cloneConfig(TEMPLATES[template]),
-        details: [], employees: [], sales: [], deposits: [], receipts: [], expenses: [], products: [], moves: [],
+        details: [], employees: [], work: [], sales: [], deposits: [], receipts: [], expenses: [], products: [], moves: [],
         cashCounts: {}, cashOpen: {}
       };
       state.companies.push(company);
@@ -1220,6 +1243,28 @@ function openEmployeeEditor(company, employee) {
       commit();
     }
   });
+}
+
+// Daily production: how many each active employee did on the date (0 removes the entry)
+function openWorkForm(date) {
+  const company = currentCompany();
+  const staff = company.employees.filter(e => isActive(e, date));
+  if (!staff.length) { alert('Nenhum funcionário ativo neste dia.'); return; }
+  const current = Object.fromEntries(company.work.filter(w => w.date === date).map(w => [w.employeeId, w.qty]));
+  openDialog(`
+    <form>
+      <h2>Produção de ${fmtDate(date)}</h2>
+      <span class="muted">Quantidade feita por cada funcionário no dia (ex.: entregas).</span>
+      ${staff.map(e => numField(e.name, 'w_' + e.id, current[e.id] || 0)).join('')}
+      ${dialogButtons()}
+    </form>`, fd => {
+      company.work = company.work.filter(w => w.date !== date || !staff.some(e => e.id === w.employeeId));
+      staff.forEach(e => {
+        const qty = num(fd.get('w_' + e.id));
+        if (qty) company.work.push({ id: uid(), date, employeeId: e.id, qty });
+      });
+      commit();
+    });
 }
 
 /* ========== Central cost editor (components per unit, with validity date) ========== */
@@ -1590,11 +1635,15 @@ function openSaleForm(date, sale) {
   if (sale) updateHint(); else refresh();
 }
 
-// Stock transfer with a partner (supplier or another company); both company sides are created together
+// Stock transfer (one trip): several products, each with a quantity per counter (e.g. full and empty).
+// With another company, the matching opposite moves are created in that company too.
 function openTransferForm(date) {
   const company = currentCompany();
   if (!company.products.length) { alert('Cadastre um produto antes de lançar transferências.'); return; }
   const partners = [['supplier', 'Fornecedor'], ...state.companies.filter(c => c.id !== company.id).map(c => [c.id, c.name])];
+  const firstProduct = company.products.some(p => p.id === nav.sale.productId) ? nav.sale.productId : company.products[0].id;
+  let lines = [{ productId: firstProduct, partnerProductId: '', qty: {} }];
+
   const form = openDialog(`
     <form>
       <h2>Transferência de estoque</h2>
@@ -1603,52 +1652,96 @@ function openTransferForm(date) {
         <label>Tipo<select name="direction"><option value="in">Entrada (recebi)</option><option value="out">Saída (enviei)</option></select></label>
         <label>Com quem<select name="partner">${options(partners, 'supplier')}</select></label>
       </div>
-      <label>Produto (${esc(company.name)})<select name="productId">${options(company.products.map(p => [p.id, p.name]), nav.sale.productId)}</select></label>
-      <label id="partner-product" hidden>Produto na outra empresa<select name="partnerProductId"></select></label>
-      <div class="grid2">
-        <label>Contador<select name="counterId">${options(company.counters.map(c => [c.id, c.name]), '')}</select></label>
-        ${numField('Quantidade', 'qty', 0)}
-      </div>
+      <div id="lines"></div>
+      <button type="button" class="mini" data-line="add">+ Outro produto na viagem</button>
       ${field('Anotação', 'text')}
       ${dialogButtons()}
     </form>`, fd => {
-      const qty = num(fd.get('qty'));
-      if (!qty) return false;
       const direction = fd.get('direction');
-      const counterId = fd.get('counterId');
       const partnerId = fd.get('partner');
       const partner = state.companies.find(c => c.id === partnerId);
-      const base = { date: fd.get('date'), text: fd.get('text').trim(), qty, transferId: uid() };
-      let partnerSide = null;
-      if (partner) {
-        const partnerProductId = fd.get('partnerProductId');
-        const partnerCounter = partner.counters.find(c => c.id === counterId)
-          || partner.counters.find(c => c.name === counterName(company, counterId));
-        if (!partnerProductId || !partnerCounter) {
-          alert(`${partner.name} precisa ter o produto e o contador correspondentes.`);
-          return false;
-        }
-        partnerSide = { id: uid(), ...base, productId: partnerProductId, direction: direction === 'in' ? 'out' : 'in', counterId: partnerCounter.id, partner: company.id };
-      }
-      company.moves.push({ id: uid(), ...base, productId: fd.get('productId'), direction, counterId, partner: partnerId });
-      if (partnerSide) partner.moves.push(partnerSide);
+      const base = { date: fd.get('date'), text: fd.get('text').trim(), transferId: uid() };
+      const mine = [];
+      const theirs = [];
+      let problem = '';
+      lines.forEach((_, i) => {
+        const productId = fd.get('lp' + i);
+        const partnerProductId = partner ? fd.get('lr' + i) : null;
+        company.counters.forEach(c => {
+          const qty = num(fd.get(`lq${i}_${c.id}`));
+          if (!qty) return;
+          mine.push({ id: uid(), ...base, qty, productId, direction, counterId: c.id, partner: partnerId });
+          if (!partner) return;
+          const partnerCounter = partner.counters.find(x => x.id === c.id) || partner.counters.find(x => x.name === c.name);
+          if (!partnerCounter || !partnerProductId) { problem = `${partner.name} precisa ter o produto e o contador correspondentes.`; return; }
+          theirs.push({
+            id: uid(), ...base, qty, productId: partnerProductId, counterId: partnerCounter.id,
+            direction: direction === 'in' ? 'out' : 'in', partner: company.id
+          });
+        });
+      });
+      if (problem) { alert(problem); return false; }
+      if (!mine.length) return false;
+      company.moves.push(...mine);
+      if (partner) partner.moves.push(...theirs);
       nav.cashDate = base.date;
       commit();
     });
 
-  // The partner's product list follows the chosen partner (default: same name as the local product)
-  const syncPartner = () => {
-    const partner = state.companies.find(c => c.id === form.elements.partner.value);
-    form.querySelector('#partner-product').hidden = !partner;
-    if (!partner) return;
-    const local = company.products.find(p => p.id === form.elements.productId.value);
-    const select = form.elements.partnerProductId;
-    select.innerHTML = partner.products.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  const partnerCompany = () => state.companies.find(c => c.id === form.elements.partner.value);
+  // The partner's product defaults to the one with the same name as the local product
+  const matchPartner = line => {
+    const partner = partnerCompany();
+    if (!partner) { line.partnerProductId = ''; return; }
+    const local = company.products.find(p => p.id === line.productId);
     const match = partner.products.find(p => local && p.name === local.name);
-    select.value = match ? match.id : (partner.products[0] ? partner.products[0].id : '');
+    line.partnerProductId = match ? match.id : (partner.products[0] ? partner.products[0].id : '');
   };
-  form.addEventListener('change', e => { if (['partner', 'productId'].includes(e.target.name)) syncPartner(); });
-  syncPartner();
+  const syncLines = () => {
+    lines = lines.map((l, i) => ({
+      productId: form.elements['lp' + i].value,
+      partnerProductId: form.elements['lr' + i] ? form.elements['lr' + i].value : l.partnerProductId,
+      qty: Object.fromEntries(company.counters.map(c => [c.id, form.elements[`lq${i}_${c.id}`].value]))
+    }));
+  };
+  const renderLines = () => {
+    const partner = partnerCompany();
+    form.querySelector('#lines').innerHTML = lines.map((l, i) => `
+      <div class="card">
+        <label>Produto (${esc(company.name)})<select name="lp${i}">${options(company.products.map(p => [p.id, p.name]), l.productId)}</select></label>
+        ${partner ? `<label>Produto em ${esc(partner.name)}<select name="lr${i}">${options(partner.products.map(p => [p.id, p.name]), l.partnerProductId)}</select></label>` : ''}
+        <div class="grid2">${company.counters.map(c => numField(c.name, `lq${i}_${c.id}`, l.qty[c.id] || 0)).join('')}</div>
+        ${lines.length > 1 ? `<button type="button" class="mini danger" data-line="del" data-i="${i}">Remover produto</button>` : ''}
+      </div>`).join('');
+  };
+
+  form.addEventListener('click', e => {
+    const btn = e.target.closest('[data-line]');
+    if (!btn) return;
+    syncLines();
+    if (btn.dataset.line === 'add') {
+      const line = { productId: company.products[0].id, partnerProductId: '', qty: {} };
+      matchPartner(line);
+      lines.push(line);
+    } else {
+      lines.splice(Number(btn.dataset.i), 1);
+    }
+    renderLines();
+  });
+  form.addEventListener('change', e => {
+    if (e.target.name === 'partner') {
+      syncLines();
+      lines.forEach(matchPartner);
+      renderLines();
+    } else if (/^lp\d+$/.test(e.target.name)) {
+      syncLines();
+      matchPartner(lines[Number(e.target.name.slice(2))]);
+      renderLines();
+    }
+  });
+
+  lines.forEach(matchPartner);
+  renderLines();
 }
 
 // Note-only movement (no stock effect)
@@ -1817,6 +1910,11 @@ function drawCaixa(doc, company, date) {
   w.heading('Transferências de estoque');
   if (!d.moves.length) w.line('Nenhuma transferência.');
   d.moves.forEach(m => w.line(`${productName(company, m.productId)}: ${moveLabel(company, m)}`));
+  if (d.work.length) {
+    w.heading('Produção da equipe');
+    d.work.forEach(x => w.line(employeeName(company, x.employeeId), String(x.qty)));
+    w.line('Total', String(sumBy(d.work, x => x.qty)), true);
+  }
 
   w.heading('Fechamento do caixa');
   w.line('Saldo anterior', pdfMoney(cash.open));
@@ -2215,6 +2313,16 @@ function cashTab(company) {
   const moveRows = d.moves.map(m => listRow(esc(productName(company, m.productId)), esc(moveLabel(company, m)), '', miniBtn('delete-move', m.id, '×', 'danger')))
     .join('') || '<span class="muted">Nenhuma transferência.</span>';
 
+  // Daily production per employee (summed per month in the team tab)
+  const hasStaff = company.employees.length > 0;
+  const workRows = d.work.map(w => kv(esc(employeeName(company, w.employeeId)), String(w.qty))).join('');
+  const workBody = hasStaff
+    ? (workRows || '<span class="muted">Nada lançado neste dia.</span>')
+    : '<span class="muted">Cadastre os funcionários na aba Equipe.</span>';
+  const workButton = hasStaff
+    ? '<button data-action="edit-work">Lançar produção</button>'
+    : '<button data-action="add-employee">+ Funcionário</button>';
+
   const stockRows = d.stock.map(s => {
     if (!s.close) return kv(esc(s.product.name), '<span class="muted">sem lançamentos</span>');
     const parts = company.counters.map(x => `${esc(x.name)} ${s.close[x.id] || 0}`);
@@ -2246,6 +2354,7 @@ function cashTab(company) {
     ${section('Depósitos', fmtMoney(sumBy(d.deposits, x => x.value)), depositRows, '<button data-action="add-deposit">+ Depósito</button>')}
     ${section('Recebimentos avulsos', fmtMoney(sumBy(d.receipts, x => x.value)), receiptRows || '<span class="muted">Ex.: fiado recebido.</span>', '<button data-action="add-receipt">+ Recebimento</button>')}
     ${section('Transferências de estoque', `${d.moves.length}`, moveRows, '<button data-action="add-transfer">+ Transferência</button>')}
+    ${section('Produção da equipe', `${sumBy(d.work, w => w.qty)}`, workBody, workButton)}
     ${closing}
     <div class="card"><strong>Estoque ao fim do dia</strong>${stockRows}</div>
     <button data-action="export-pdf">Exportar PDF</button>`;
@@ -2404,6 +2513,26 @@ function teamTab(company) {
   const now = today();
   const salaryNow = emp => (isActive(emp, now) ? (strictAt(emp.salaries, now) || { value: 0 }).value : 0);
   const monthly = sumBy(company.employees, salaryNow);
+
+  // Monthly production: days logged, total and average per day, per employee
+  const totals = workByMonth(company, nav.teamMonth);
+  const workRows = company.employees.map(emp => {
+    const t = totals[emp.id] || { qty: 0, days: 0 };
+    return `<tr><td>${esc(emp.name)}</td><td>${t.days}</td><td>${t.qty}</td><td>${t.days ? fmtNum(t.qty / t.days) : '—'}</td></tr>`;
+  }).join('');
+  const allQty = sumBy(Object.values(totals), t => t.qty);
+  const production = company.employees.length ? `
+    <div class="card">
+      <strong>Produção no mês</strong>
+      <label>Mês<input type="month" data-filter="teamMonth" value="${nav.teamMonth}"></label>
+      <table>
+        <tr><th></th><th>Dias</th><th>Total</th><th>Média/dia</th></tr>
+        ${workRows}
+        <tr class="total"><td>Total</td><td></td><td>${allQty}</td><td></td></tr>
+      </table>
+      <span class="muted">Lançada no Caixa, em "Lançar produção".</span>
+    </div>` : '';
+
   const cards = company.employees.map(emp => {
     const v = strictAt(emp.salaries, now);
     const dates = [emp.start ? `Admissão ${fmtDate(emp.start)}` : '', emp.end ? `Desligamento ${fmtDate(emp.end)}` : ''].filter(Boolean).join(' · ');
@@ -2424,6 +2553,7 @@ function teamTab(company) {
       <strong>${fmtMoney(monthly)}</strong>
       <span class="muted">Entra no resultado da empresa, proporcional aos dias.</span>
     </div>
+    ${production}
     ${cards}
     <button class="primary" data-action="add-employee">+ Funcionário</button>`;
 }
@@ -2566,7 +2696,7 @@ const actions = {
   back() { nav.screen = BACK[nav.screen] || 'companies'; render(); },
   'open-company'(d) {
     Object.assign(nav, {
-      screen: 'company', cid: d.id, tab: 'cash', detailsOpen: false, cashDate: today(),
+      screen: 'company', cid: d.id, tab: 'cash', detailsOpen: false, cashDate: today(), teamMonth: today().slice(0, 7),
       from: '', to: '', metricProduct: '', period: 30
     });
     render();
@@ -2687,8 +2817,10 @@ const actions = {
   'delete-move'(d) {
     const c = currentCompany();
     const move = c.moves.find(m => m.id === d.id);
-    const linked = move && move.transferId && move.partner !== 'supplier';
-    if (!confirm(linked ? 'Excluir esta transferência nas duas empresas?' : 'Excluir esta movimentação?')) return;
+    // A transfer is one trip: deleting any of its items removes the whole trip (in every company)
+    const items = move && move.transferId
+      ? sumBy(state.companies, x => x.moves.filter(m => m.transferId === move.transferId).length) : 1;
+    if (!confirm(items > 1 ? 'Excluir esta transferência inteira (todos os itens da viagem)?' : 'Excluir esta movimentação?')) return;
     if (move && move.transferId) state.companies.forEach(x => { x.moves = x.moves.filter(m => m.transferId !== move.transferId); });
     else c.moves = c.moves.filter(m => m.id !== d.id);
     commit();
@@ -2703,10 +2835,12 @@ const actions = {
   'delete-employee'(d) {
     const c = currentCompany();
     const emp = c.employees.find(e => e.id === d.id);
-    if (!confirm(`Excluir "${emp.name}"? A folha do passado deixa de contá-lo.`)) return;
+    if (!confirm(`Excluir "${emp.name}"? A folha e a produção do passado deixam de contá-lo.`)) return;
     c.employees = c.employees.filter(e => e.id !== d.id);
+    c.work = c.work.filter(w => w.employeeId !== d.id);
     commit();
   },
+  'edit-work': () => openWorkForm(nav.cashDate),
 
   // --- Central costs ---
   'add-catalog'() {
@@ -2763,10 +2897,10 @@ document.addEventListener('click', e => {
   if (el && actions[el.dataset.action]) actions[el.dataset.action](el.dataset);
 });
 
-// Filters (cash date, movement dates, metrics, finance, comparison) write straight into nav
+// Filters (cash date, team month, movement dates, metrics, finance, comparison) write straight into nav
 $app.addEventListener('change', e => {
   const key = e.target.dataset.filter;
-  if (!key || (key === 'cashDate' && !e.target.value)) return;
+  if (!key || (['cashDate', 'teamMonth'].includes(key) && !e.target.value)) return;
   nav[key] = e.target.value;
   render();
 });
@@ -2774,6 +2908,7 @@ $app.addEventListener('change', e => {
 /* ========== Init ========== */
 (async function init() {
   nav.cashDate = today();
+  nav.teamMonth = today().slice(0, 7);
   const raw = await Store.get('state');
   if (raw && Array.isArray(raw.companies)) {
     const snapshot = JSON.stringify(raw);
