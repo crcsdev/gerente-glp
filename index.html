@@ -100,6 +100,7 @@
 <main id="scroll"><div id="app"></div></main>
 <dialog id="dlg"></dialog>
 
+<script src="stoic-nacl.js"></script>
 <script>
 'use strict';
 
@@ -905,6 +906,7 @@ async function commit() {
   resetCache();
   render();
   await Store.set('state', state);
+  scheduleStoicBackup();
 }
 
 // Stores a safety copy only if that slot is still empty (never overwrites an earlier original)
@@ -2054,6 +2056,156 @@ function importBackup() {
   input.click();
 }
 
+
+/* ========== Backup automatico no STOIC (mesma conta/chave dos outros apps) ========== */
+const STOIC_API = 'https://stoic.crcs.pro/api';
+const STOIC_APP = 'gerente-glp';
+let stoicUser = null, stoicStatus = '', stoicTimer = null, stoicBusy = false, stoicSuppress = false;
+try { if (window.nacl && crypto.getRandomValues) nacl.setPRNG((x,n)=>crypto.getRandomValues(x.subarray(0,n))); } catch {}
+const b64 = bytes => { let b=''; for (let i=0;i<bytes.length;i+=0x8000) b+=String.fromCharCode(...bytes.subarray(i,i+0x8000)); return btoa(b); };
+const unb64 = t => Uint8Array.from(atob(t), c=>c.charCodeAt(0));
+async function stoicToken(){ return Store.get('stoic-token'); }
+async function stoicApi(path, opts={}, auth=false){
+  const headers={'Content-Type':'application/json', ...(opts.headers||{})};
+  if(auth){ const t=await stoicToken(); if(t) headers.Authorization='Bearer '+t; }
+  const r=await fetch(STOIC_API+path,{...opts,headers});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.error||d.message||('STOIC '+r.status));
+  return d;
+}
+function stoicCard(){
+  if(!stoicUser) return `<div class="card"><strong>Backup no STOIC</strong>
+    <span class="muted">Entre com a mesma chave dos meus outros apps e o backup sobe sozinho a cada alteração. ${esc(stoicStatus)}</span>
+    <div class="btns"><button data-action="stoic-login">Entrar com chave</button>
+    <button data-action="stoic-register">Criar conta</button></div></div>`;
+  return `<div class="card"><strong>Backup no STOIC</strong>
+    <span class="muted">@${esc(stoicUser)} · ${esc(stoicStatus||'automático a cada alteração')}</span>
+    <div class="btns"><button data-action="stoic-backup-now">Salvar agora</button>
+    <button data-action="stoic-load">Carregar da conta</button>
+    <button data-action="stoic-logout">Sair</button></div></div>`;
+}
+function stoicSetStatus(t){ stoicStatus=t; if(nav.screen==='companies') render(); }
+async function stoicSaveSession(token,username){ await Store.set('stoic-token',token); await Store.set('stoic-username',username); stoicUser=username; }
+async function stoicAfterLogin(){
+  stoicSetStatus('conectado');
+  const remote=await stoicFetchRemote().catch(()=>null);
+  const base=await Store.get('stoic-base');
+  if(remote && remote.deviceId!==(await stoicDevice()) && (!base || Date.parse(remote.updatedAt)>Date.parse(base))){
+    if(confirm('Há um backup mais novo na sua conta STOIC. Carregar ele aqui, substituindo os dados deste aparelho?')){
+      await stoicApplyRemote(remote); return;
+    }
+  }
+  scheduleStoicBackup(true);
+}
+function stoicLogin(){
+  const input=document.createElement('input'); input.type='file'; input.accept='application/json';
+  input.onchange=async()=>{ try{
+    const key=JSON.parse(await input.files[0].text());
+    if(key.type!=='stoic-key'||!key.username||!key.secretKey) throw new Error('Arquivo de chave inválido.');
+    const {challenge}=await stoicApi('/auth/key/challenge',{method:'POST',body:JSON.stringify({username:key.username})});
+    const sig=nacl.sign.detached(unb64(challenge),unb64(key.secretKey));
+    const r=await stoicApi('/auth/key/login',{method:'POST',body:JSON.stringify({username:key.username,signature:b64(sig)})});
+    await stoicSaveSession(r.token,r.user.username); render(); await stoicAfterLogin();
+  }catch(e){ alert(e.message); } };
+  input.click();
+}
+async function stoicRegister(){
+  const username=(prompt('Nome de usuário (3 a 30 letras, números ou _):')||'').trim();
+  if(!username) return;
+  if(!/^[a-zA-Z0-9_]{3,30}$/.test(username)){ alert('Nome de usuário inválido.'); return; }
+  try{
+    const pair=nacl.sign.keyPair();
+    const key={type:'stoic-key',version:1,username,publicKey:b64(pair.publicKey),secretKey:b64(pair.secretKey)};
+    const r=await stoicApi('/auth/key/register',{method:'POST',body:JSON.stringify({username,publicKey:key.publicKey})});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(new Blob([JSON.stringify(key,null,2)],{type:'application/json'}));
+    a.download=`stoic-key-${username}.json`; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    await stoicSaveSession(r.token,r.user.username); render();
+    alert('Conta criada. Guarde o arquivo de chave baixado: perder a chave é perder a conta.');
+    scheduleStoicBackup(true);
+  }catch(e){ alert(e.message); }
+}
+async function stoicLogout(){
+  await Store.set('stoic-token',null); await Store.set('stoic-username',null);
+  stoicUser=null; stoicStatus=''; render();
+}
+async function stoicDevice(){
+  let d=await Store.get('stoic-device');
+  if(!d){ d='glp-'+Math.random().toString(36).slice(2)+Date.now().toString(36); await Store.set('stoic-device',d); }
+  return d;
+}
+async function stoicFetchRemote(){
+  const list=await stoicApi('/files?q=data.json&limit=100',{},true);
+  const files=(list.files||[]).filter(f=>f.name==='data.json'&&f.appId===STOIC_APP&&!f.deletedAt)
+    .sort((a,b)=>b.uploadedAt.localeCompare(a.uploadedAt)).slice(0,10);
+  const token=await stoicToken(); let best=null;
+  for(const f of files){
+    try{
+      const r=await fetch(`${STOIC_API}/files/${encodeURIComponent(f.id)}/download`,{headers:{Authorization:'Bearer '+token}});
+      if(!r.ok) continue;
+      const env=JSON.parse(await r.text());
+      if(env&&env.version===1&&env.data&&(!best||Date.parse(env.updatedAt)>Date.parse(best.updatedAt))) best={...env,fileIds:files.map(x=>x.id)};
+    }catch{}
+  }
+  return best;
+}
+async function stoicApplyRemote(remote){
+  if(!remote||!Array.isArray(remote.data.companies)) throw new Error('Backup da conta inválido.');
+  stoicSuppress=true;
+  state=migrate(remote.data); normalizeState(state); nav.screen='companies';
+  await Store.set('state',state); await Store.set('stoic-base',remote.updatedAt); await Store.set('stoic-pending',false);
+  stoicSuppress=false; resetCache(); render(); stoicSetStatus('carregado da conta');
+}
+async function stoicLoadRemote(manual){
+  try{
+    const remote=await stoicFetchRemote();
+    if(!remote){ if(manual) alert('Ainda não há backup na conta.'); return; }
+    if(manual&&!confirm('Substituir os dados deste aparelho pelo backup da conta STOIC?')) return;
+    await stoicApplyRemote(remote);
+  }catch(e){ if(manual) alert(e.message); }
+}
+function scheduleStoicBackup(immediate=false){
+  if(stoicSuppress||!stoicUser) return;
+  Store.set('stoic-pending',true);
+  clearTimeout(stoicTimer);
+  stoicTimer=setTimeout(()=>stoicBackup(false), immediate?0:5000);
+}
+async function stoicBackup(manual){
+  if(stoicBusy||!stoicUser) return;
+  stoicBusy=true;
+  try{
+    const remote=await stoicFetchRemote().catch(()=>null);
+    const base=await Store.get('stoic-base');
+    if(remote&&remote.deviceId!==(await stoicDevice())&&(!base||Date.parse(remote.updatedAt)>Date.parse(base))){
+      stoicSetStatus('há backup mais novo de outro aparelho — use Carregar da conta');
+      if(manual) alert('Há um backup mais novo de outro aparelho. Carregue ele antes de salvar por cima.');
+      return;
+    }
+    const updatedAt=new Date(Math.max(Date.now(),(base?Date.parse(base):0)+1,(remote?Date.parse(remote.updatedAt):0)+1)).toISOString();
+    const envelope={version:1,updatedAt,deviceId:await stoicDevice(),data:state};
+    const form=new FormData();
+    form.append('file',new Blob([JSON.stringify(envelope)],{type:'application/json'}),'data.json');
+    const token=await stoicToken();
+    const r=await fetch(`${STOIC_API}/files?app=${STOIC_APP}`,{method:'POST',headers:{Authorization:'Bearer '+token},body:form});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok||!d.id) throw new Error(d.error||d.message||('Upload falhou ('+r.status+')'));
+    for(const id of (remote?.fileIds||[])) stoicApi('/files/'+encodeURIComponent(id),{method:'DELETE'},true).catch(()=>{});
+    await Store.set('stoic-base',updatedAt); await Store.set('stoic-pending',false);
+    stoicSetStatus('salvo '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}));
+  }catch(e){
+    stoicSetStatus('pendente, tento de novo em 1 hora');
+    if(manual) alert(e.message);
+  }finally{ stoicBusy=false; }
+}
+async function initStoicBackup(){
+  stoicUser=await Store.get('stoic-username');
+  if(!stoicUser||!(await stoicToken())){ stoicUser=null; return; }
+  render();
+  if(await Store.get('stoic-pending')) scheduleStoicBackup(true);
+  else stoicAfterLogin().catch(()=>{});
+  setInterval(async()=>{ if(await Store.get('stoic-pending')) stoicBackup(false); },60*60*1000);
+}
+
 /* ========== View helpers ========== */
 const selectFilter = (label, key, items, current) => `
   <label>${label}<select data-filter="${key}">${options(items, current)}</select></label>`;
@@ -2135,7 +2287,8 @@ function companiesView() {
       <div class="btns">
         <button data-action="export">Exportar backup</button>
         <button data-action="import">Importar backup</button>
-      </div>`
+      </div>
+      ${stoicCard()}`
   };
 }
 
@@ -2887,7 +3040,12 @@ const actions = {
   },
 
   export: exportBackup,
-  import: importBackup
+  import: importBackup,
+  'stoic-login': stoicLogin,
+  'stoic-register': stoicRegister,
+  'stoic-logout': stoicLogout,
+  'stoic-backup-now': () => stoicBackup(true),
+  'stoic-load': () => stoicLoadRemote(true)
 };
 
 /* ========== Events ========== */
@@ -2922,6 +3080,7 @@ $app.addEventListener('change', e => {
     }
   }
   render();
+  initStoicBackup();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 })();
