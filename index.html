@@ -93,6 +93,27 @@
   .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
   .preview { font-weight: 700; }
   .preview.neg { color: var(--danger); }
+  button:active { filter: brightness(.92); }
+
+  /* Chat STOIC: mesma identidade do app */
+  .badge { display: inline-block; min-width: 22px; padding: 1px 6px; border-radius: 999px;
+           background: var(--danger); color: #fff; font-size: .8rem; font-weight: 700; text-align: center; }
+  .chat-list { display: flex; flex-direction: column; gap: 12px; }
+  .chat-row { width: 100%; }
+  .chat-last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-when { font-size: .8rem; }
+  .chat-wrap { flex: 1; display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .chat-msgs { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+  .bubble { max-width: 85%; padding: 8px 12px; border-radius: 14px; display: flex; flex-direction: column; gap: 2px; }
+  .bubble span { white-space: pre-wrap; word-break: break-word; }
+  .bubble small { font-size: .75rem; opacity: .75; }
+  .bubble.mine { align-self: flex-end; background: var(--brand); color: #fff; border-bottom-right-radius: 4px; }
+  .bubble.theirs { align-self: flex-start; background: var(--card); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  /* Campo de mensagem sempre visivel acima do teclado */
+  .chat-composer { position: sticky; bottom: 0; display: flex; gap: 8px; padding: 8px 0 calc(4px + env(safe-area-inset-bottom));
+                   background: var(--bg); }
+  .chat-composer input { flex: 1; }
+  .chat-composer button { flex: none; }
 </style>
 </head>
 <body>
@@ -388,7 +409,8 @@ const nav = {
   sale: { productId: '', method: '' }, // last sale defaults (memory only)
   from: '', to: '',               // movements date filter
   metricProduct: '', period: 30,  // metrics filters
-  finPeriod: '30', cmpSort: 'profit' // finance / comparison filters
+  finPeriod: '30', cmpSort: 'profit', // finance / comparison filters
+  chatUser: ''              // amigo da conversa aberta no chat STOIC
 };
 
 const $top = document.getElementById('top');
@@ -2127,7 +2149,10 @@ async function stoicRegister(){
 }
 async function stoicLogout(){
   await Store.set('stoic-token',null); await Store.set('stoic-username',null);
-  stoicUser=null; stoicStatus=''; render();
+  stoicUser=null; stoicStatus='';
+  chatConvs=null; chatMsgs=[]; chatFriend=null; chatDraft=''; chatUnread=0; chatError='';
+  if(nav.screen==='chat'||nav.screen==='chatThread') nav.screen='companies';
+  render();
 }
 async function stoicDevice(){
   let d=await Store.get('stoic-device');
@@ -2201,9 +2226,175 @@ async function initStoicBackup(){
   stoicUser=await Store.get('stoic-username');
   if(!stoicUser||!(await stoicToken())){ stoicUser=null; return; }
   render();
+  chatTick();
   if(await Store.get('stoic-pending')) scheduleStoicBackup(true);
   else stoicAfterLogin().catch(()=>{});
   setInterval(async()=>{ if(await Store.get('stoic-pending')) stoicBackup(false); },60*60*1000);
+}
+
+/* ========== Chat STOIC (mesma conta/chave e sessao do backup) ========== */
+// Conversas so entre amigos aceitos; regras no servidor (/api/messages/*).
+// Logado pelo backup, o chat abre direto, sem pedir a chave de novo.
+let chatConvs=null, chatMsgs=[], chatFriend=null, chatDraft='', chatUnread=0,
+    chatError='', chatHasMore=false, chatPollTimer=null, chatSending=false;
+const chatName=c=>(c&&c.displayName)||('@'+(c?c.username:''));
+const chatBadge=()=>chatUnread?` <span class="badge">${chatUnread>99?'99+':chatUnread}</span>`:'';
+function chatTime(iso){
+  const d=new Date(iso); if(isNaN(d)) return '';
+  const t=d.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
+  return d.toDateString()===new Date().toDateString()?t:d.toLocaleDateString('pt-BR')+' '+t;
+}
+// Junta paginas/polling sem duplicar id, da mais antiga para a mais nova
+function chatMerge(existing,incoming){
+  const byId=new Map(existing.map(m=>[m.id,m]));
+  for(const m of incoming) byId.set(m.id,m);
+  return [...byId.values()].sort((a,b)=>a.id-b.id);
+}
+async function chatLoadConvs(){
+  if(!stoicUser) return;
+  const r=await stoicApi('/messages/conversations',{},true);
+  chatConvs=r.conversations||[];
+  chatUnread=chatConvs.reduce((sum,c)=>sum+Math.max(0,c.unread||0),0);
+}
+function chatListHtml(){
+  if(!chatConvs) return chatError
+    ? `<div class="card"><span class="muted">${esc(chatError)}</span><button data-action="chat-retry">Tentar de novo</button></div>`
+    : '<p class="muted">Carregando conversas…</p>';
+  if(!chatConvs.length) return `<div class="card"><strong>Nenhum amigo ainda</strong>
+    <span class="muted">O chat é só entre amigos aceitos da conta STOIC. Adicione amigos no app STOIC e eles aparecem aqui.</span></div>`;
+  return chatConvs.map(c=>`
+    <button class="card chat-row" data-action="open-thread" data-user="${esc(c.username)}">
+      <span class="row"><strong>${esc(chatName(c))}</strong>${c.unread?`<span class="badge">${c.unread}</span>`:''}</span>
+      <span class="muted chat-last">${c.lastMessage?esc((c.lastMessage.mine?'Você: ':'')+c.lastMessage.text):'Sem mensagens ainda'}</span>
+      ${c.lastMessage?`<span class="muted chat-when">${chatTime(c.lastMessage.createdAt)}</span>`:''}
+    </button>`).join('');
+}
+function chatMsgsHtml(){
+  const older=chatHasMore?'<button data-action="chat-older">Carregar mensagens anteriores</button>':'';
+  if(!chatMsgs.length) return older+'<p class="muted">Nenhuma mensagem ainda. Diga oi!</p>';
+  return older+chatMsgs.map(m=>`
+    <div class="bubble ${m.mine?'mine':'theirs'}"><span>${esc(m.text)}</span>
+    <small>${chatTime(m.createdAt)}${m.mine?(m.readAt?' · lida':' · enviada'):''}</small></div>`).join('');
+}
+function chatPaintMsgs(scrollBottom){
+  const el=document.getElementById('chat-msgs');
+  if(!el) return;
+  const nearBottom=$scroll.scrollHeight-$scroll.scrollTop-$scroll.clientHeight<160;
+  el.innerHTML=chatMsgsHtml();
+  if(scrollBottom||nearBottom) $scroll.scrollTop=$scroll.scrollHeight;
+}
+// Abrir a conversa marca as recebidas como lidas no servidor
+async function chatOpenThread(username){
+  nav.chatUser=username; nav.screen='chatThread';
+  chatMsgs=[]; chatFriend=null; chatDraft=''; chatHasMore=false;
+  render();
+  try{
+    const r=await stoicApi('/messages/with/'+encodeURIComponent(username),{},true);
+    if(nav.screen!=='chatThread'||nav.chatUser!==username) return;
+    chatFriend=r.friend||null; chatMsgs=r.messages||[]; chatHasMore=chatMsgs.length>=100;
+    $top.innerHTML=`<button class="back" data-action="back">←</button><h1>${esc(chatFriend?chatName(chatFriend):('@'+username))}</h1>`;
+    chatPaintMsgs(true);
+    chatLoadConvs().catch(()=>{});
+  }catch(e){
+    chatError='Não consegui abrir a conversa agora.';
+    const el=document.getElementById('chat-msgs');
+    if(el) el.innerHTML=`<div class="card"><span class="muted">${esc(chatError)}</span><button data-action="chat-retry">Tentar de novo</button></div>`;
+  }
+}
+async function chatOlder(){
+  if(!chatMsgs.length) return;
+  const before=chatMsgs[0].id, oldHeight=$scroll.scrollHeight;
+  try{
+    const r=await stoicApi('/messages/with/'+encodeURIComponent(nav.chatUser)+'?before='+before,{},true);
+    const page=r.messages||[];
+    chatHasMore=page.length>=100;
+    chatMsgs=chatMerge(chatMsgs,page);
+    chatPaintMsgs(false);
+    $scroll.scrollTop+=$scroll.scrollHeight-oldHeight; // mantem a posicao de leitura
+  }catch{ alert('Não consegui carregar as mensagens anteriores.'); }
+}
+async function chatSend(){
+  const text=chatDraft.trim();
+  if(!text||chatSending||!nav.chatUser) return;
+  chatSending=true;
+  try{
+    const r=await stoicApi('/messages/with/'+encodeURIComponent(nav.chatUser),
+      {method:'POST',body:JSON.stringify({text:text.slice(0,2000)})},true);
+    chatMsgs=chatMerge(chatMsgs,[r.message]);
+    chatDraft='';
+    const input=document.getElementById('chat-input');
+    if(input) input.value='';
+    chatPaintMsgs(true);
+    chatLoadConvs().catch(()=>{});
+  }catch(e){ alert(e.message||'Não consegui enviar a mensagem.'); }
+  finally{ chatSending=false; }
+}
+// Polling de 5s: badge de nao lidas, lista e conversa aberta (sem
+// re-renderizar a tela toda, para nao perder foco nem o rascunho)
+async function chatTick(){
+  if(!stoicUser||document.hidden) return;
+  try{
+    if(nav.screen==='chatThread'&&nav.chatUser){
+      const user=nav.chatUser;
+      const r=await stoicApi('/messages/with/'+encodeURIComponent(user),{},true);
+      if(nav.screen!=='chatThread'||nav.chatUser!==user) return;
+      chatFriend=r.friend||chatFriend;
+      const merged=chatMerge(chatMsgs,r.messages||[]);
+      const changed=merged.length!==chatMsgs.length
+        ||merged.some((m,i)=>!chatMsgs[i]||m.id!==chatMsgs[i].id||m.readAt!==chatMsgs[i].readAt);
+      chatMsgs=merged;
+      if(changed) chatPaintMsgs(false);
+      await chatLoadConvs();
+    }else{
+      const before=chatUnread;
+      await chatLoadConvs();
+      chatError='';
+      if(nav.screen==='chat'){
+        const el=document.getElementById('chat-list');
+        if(el) el.innerHTML=chatListHtml();
+      }else if(chatUnread!==before&&nav.screen==='companies') render();
+    }
+  }catch{
+    chatError='Não consegui falar com o servidor STOIC agora.';
+    if(nav.screen==='chat'&&!chatConvs){
+      const el=document.getElementById('chat-list');
+      if(el) el.innerHTML=chatListHtml();
+    }
+  }
+}
+function startChatPolling(){
+  if(chatPollTimer) return;
+  chatTick();
+  chatPollTimer=setInterval(chatTick,5000);
+}
+// Com o teclado aberto, o corpo encolhe para a area visivel e o campo
+// de mensagem continua a vista (cabecalho parado, so o conteudo sobe)
+function chatFitViewport(){
+  if(window.visualViewport&&nav.screen==='chatThread')
+    document.body.style.height=window.visualViewport.height+'px';
+  else document.body.style.height='';
+}
+if(window.visualViewport) window.visualViewport.addEventListener('resize',chatFitViewport);
+
+function chatView(){
+  if(!stoicUser) return { title:'Chat STOIC', back:true, html:`
+    <div class="card"><strong>Chat com amigos</strong>
+    <span class="muted">Entre com a mesma chave dos meus outros apps: o chat usa a mesma conta do backup e não pede a chave de novo depois.</span></div>
+    ${stoicCard()}` };
+  return { title:'Chat STOIC', back:true, html:`
+    <span class="muted">Conversando como @${esc(stoicUser)} · só amigos aceitos</span>
+    <div id="chat-list" class="chat-list">${chatListHtml()}</div>` };
+}
+function chatThreadView(){
+  return { title:chatFriend?chatName(chatFriend):('@'+nav.chatUser), back:true, html:`
+    <div class="chat-wrap">
+      <div id="chat-msgs" class="chat-msgs">${chatMsgsHtml()}</div>
+      <div class="chat-composer">
+        <input id="chat-input" type="text" maxlength="2000" placeholder="Mensagem"
+               autocomplete="off" enterkeyhint="send" value="${esc(chatDraft)}">
+        <button class="primary" data-action="chat-send">Enviar</button>
+      </div>
+    </div>` };
 }
 
 /* ========== View helpers ========== */
@@ -2288,6 +2479,7 @@ function companiesView() {
         <button data-action="export">Exportar backup</button>
         <button data-action="import">Importar backup</button>
       </div>
+      <button data-action="open-chat">Chat com amigos${chatBadge()}</button>
       ${stoicCard()}`
   };
 }
@@ -2821,9 +3013,10 @@ function productView() {
 
 const views = {
   companies: companiesView, company: companyView, product: productView,
-  catalog: catalogView, catalogItem: catalogItemView, compare: compareView
+  catalog: catalogView, catalogItem: catalogItemView, compare: compareView,
+  chat: chatView, chatThread: chatThreadView
 };
-const BACK = { company: 'companies', product: 'company', catalog: 'companies', catalogItem: 'catalog', compare: 'companies' };
+const BACK = { company: 'companies', product: 'company', catalog: 'companies', catalogItem: 'catalog', compare: 'companies', chat: 'companies', chatThread: 'chat' };
 
 let lastViewKey = '';
 function render() {
@@ -2835,10 +3028,13 @@ function render() {
     nav.screen = 'companies';
     v = views.companies();
   }
-  const key = [nav.screen, nav.cid, nav.pid, nav.catId].join('|');
+  const key = [nav.screen, nav.cid, nav.pid, nav.catId, nav.chatUser].join('|');
   if (key !== lastViewKey) { $scroll.scrollTop = 0; lastViewKey = key; } // new screen -> start at the top
   $top.innerHTML = `${v.back ? '<button class="back" data-action="back">←</button>' : ''}<h1>${esc(v.title)}</h1>`;
+  $app.style.minHeight = nav.screen === 'chatThread' ? '100%' : '';
   $app.innerHTML = v.html;
+  chatFitViewport();
+  if (nav.screen === 'chatThread') $scroll.scrollTop = $scroll.scrollHeight; // conversa abre na ultima mensagem
 }
 
 /* ========== Actions (dispatched via data-action) ========== */
@@ -3045,7 +3241,12 @@ const actions = {
   'stoic-register': stoicRegister,
   'stoic-logout': stoicLogout,
   'stoic-backup-now': () => stoicBackup(true),
-  'stoic-load': () => stoicLoadRemote(true)
+  'stoic-load': () => stoicLoadRemote(true),
+  'open-chat'() { nav.screen = 'chat'; render(); chatTick(); },
+  'open-thread': d => chatOpenThread(d.user),
+  'chat-send': chatSend,
+  'chat-older': chatOlder,
+  'chat-retry'() { chatError=''; if (nav.screen === 'chatThread') chatOpenThread(nav.chatUser); else { render(); chatTick(); } }
 };
 
 /* ========== Events ========== */
@@ -3053,6 +3254,17 @@ document.addEventListener('click', e => {
   if (e.target.closest('[data-close]')) { $dlg.close(); return; }
   const el = e.target.closest('[data-action]');
   if (el && actions[el.dataset.action]) actions[el.dataset.action](el.dataset);
+});
+
+$app.addEventListener('input', e => {
+  if (e.target.id === 'chat-input') chatDraft = e.target.value;
+});
+$app.addEventListener('keydown', e => {
+  if (e.target.id === 'chat-input' && e.key === 'Enter') { e.preventDefault(); chatSend(); }
+});
+$app.addEventListener('focusin', e => {
+  if (e.target.id === 'chat-input')
+    setTimeout(() => { chatFitViewport(); e.target.scrollIntoView({ block: 'nearest' }); $scroll.scrollTop = $scroll.scrollHeight; }, 300);
 });
 
 // Filters (cash date, team month, movement dates, metrics, finance, comparison) write straight into nav
@@ -3081,6 +3293,7 @@ $app.addEventListener('change', e => {
   }
   render();
   initStoicBackup();
+  startChatPolling();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 })();
