@@ -126,6 +126,41 @@
   #legal-gate a.legal-link:active { filter: brightness(.92); }
   #legal-gate .legal-error { color: var(--danger); }
   #legal-gate button:disabled { opacity: .6; }
+
+  /* Janela STOIC: tela cheia no molde da pagina STOIC do HIDRATE.SE
+     (abas Conta/Amigos/Chat/Perfil/Feedback, descricao e status
+     abaixo do container), na identidade do GLP */
+  #stoic-window { position: fixed; inset: 0; z-index: 9000; background: var(--bg);
+                  display: flex; flex-direction: column;
+                  padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom)); }
+  #stoic-window .win { max-width: 560px; width: 100%; margin: 0 auto; flex: 1; min-height: 0;
+                       display: flex; flex-direction: column; gap: 16px; }
+  #stoic-window .win-head { display: flex; align-items: center; justify-content: space-between; padding-left: 4px; }
+  #stoic-window .win-head h2 { margin: 0; font-size: 1.5rem; }
+  #stoic-window .win-close { width: 44px; height: 44px; border-radius: 999px; border: 0;
+                             background: transparent; font-size: 28px; line-height: 1; padding: 0; }
+  #stoic-window .win-box { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+                           background: var(--card); border: 1px solid var(--line); border-radius: 20px; }
+  #stoic-window .win-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px; }
+  #stoic-window .win-tabs button { flex: 1 1 auto; border-radius: 999px; min-height: 44px; padding: 8px 10px;
+                                   display: flex; align-items: center; justify-content: center; gap: 6px; }
+  #stoic-window .win-tabs button.on { background: var(--brand); color: #fff; border-color: var(--brand); }
+  #stoic-window .win-tabs button.on .badge { background: #fff; color: var(--brand); }
+  #stoic-window .win-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 12px;
+                            display: flex; flex-direction: column; gap: 12px; }
+  #stoic-window .win-about { display: flex; flex-direction: column; gap: 4px; padding: 0 4px; }
+  #stoic-window .win-about .status { font-weight: 700; }
+  #stoic-window .chat-composer { background: var(--card); }
+  .stoic-person { display: flex; align-items: center; gap: 10px; }
+  .stoic-person .who { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .stoic-avatar { width: 44px; height: 44px; border-radius: 999px; flex: none; display: flex;
+                  align-items: center; justify-content: center; background: var(--brand);
+                  color: #fff; font-weight: 700; overflow: hidden; }
+  .stoic-avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .stoic-avatar.big { width: 96px; height: 96px; font-size: 2rem; }
+  .chips { display: flex; gap: 8px; }
+  .chips button { flex: 1; border-radius: 999px; min-height: 44px; }
+  .chips button.on { background: var(--brand); color: #fff; border-color: var(--brand); }
 </style>
 </head>
 <body>
@@ -133,6 +168,7 @@
 <main id="scroll"><div id="app"></div></main>
 <dialog id="dlg"></dialog>
 <div id="legal-gate" hidden role="dialog" aria-modal="true" aria-label="Termos e privacidade"></div>
+<div id="stoic-window" hidden role="dialog" aria-modal="true" aria-label="STOIC"></div>
 
 <script src="stoic-nacl.js"></script>
 <script>
@@ -2096,6 +2132,7 @@ function importBackup() {
 const STOIC_API = 'https://stoic.crcs.pro/api';
 const STOIC_APP = 'gerente-glp';
 let stoicUser = null, stoicStatus = '', stoicTimer = null, stoicBusy = false, stoicSuppress = false;
+let stoicWinOpen = false, stoicWinTab = 'conta';
 try { if (window.nacl && crypto.getRandomValues) nacl.setPRNG((x,n)=>crypto.getRandomValues(x.subarray(0,n))); } catch {}
 const b64 = bytes => { let b=''; for (let i=0;i<bytes.length;i+=0x8000) b+=String.fromCharCode(...bytes.subarray(i,i+0x8000)); return btoa(b); };
 const unb64 = t => Uint8Array.from(atob(t), c=>c.charCodeAt(0));
@@ -2163,18 +2200,30 @@ async function stoicAcceptLegal(){
     stoicRenderLegal('Não consegui registrar o aceite. Confira a internet e tente de novo.');
   }
 }
-function stoicCard(){
-  if(!stoicUser) return `<div class="card"><strong>Backup no STOIC</strong>
-    <span class="muted">Entre com a mesma chave dos meus outros apps e o backup sobe sozinho a cada alteração. ${esc(stoicStatus)}</span>
+function stoicStatusText(){
+  return stoicUser
+    ? '@' + stoicUser + ' · ' + (stoicStatus || 'backup automático a cada alteração')
+    : (stoicStatus || 'sem login — entre com sua chave para o backup subir sozinho');
+}
+// Aba Conta da janela STOIC: mesma sessao/chave do backup de sempre
+function stoicContaHtml(){
+  if(!stoicUser) return `<div class="card"><strong>Conta STOIC</strong>
+    <span class="muted">Entre com a mesma chave dos meus outros apps e o backup do Gerente GLP sobe sozinho a cada alteração.</span>
     <div class="btns"><button data-action="stoic-login">Entrar com chave</button>
     <button data-action="stoic-register">Criar conta</button></div></div>`;
-  return `<div class="card"><strong>Backup no STOIC</strong>
-    <span class="muted">@${esc(stoicUser)} · ${esc(stoicStatus||'automático a cada alteração')}</span>
+  return `<div class="card"><strong>Conta STOIC</strong>
+    <span class="muted" id="stoic-conta-status">${esc(stoicStatusText())}</span>
     <div class="btns"><button data-action="stoic-backup-now">Salvar agora</button>
-    <button data-action="stoic-load">Carregar da conta</button>
-    <button data-action="stoic-logout">Sair</button></div></div>`;
+    <button data-action="stoic-load">Carregar da conta</button></div>
+    <button data-action="stoic-logout">Sair</button></div>`;
 }
-function stoicSetStatus(t){ stoicStatus=t; if(nav.screen==='companies') render(); }
+function stoicSetStatus(t){
+  stoicStatus = t;
+  const el = document.getElementById('stoic-win-status');
+  if (el) el.textContent = stoicStatusText();
+  const c = document.getElementById('stoic-conta-status');
+  if (c) c.textContent = stoicStatusText();
+}
 async function stoicSaveSession(token,username){ await Store.set('stoic-token',token); await Store.set('stoic-username',username); stoicUser=username; }
 async function stoicAfterLogin(){
   stoicCheckLegal();
@@ -2196,7 +2245,7 @@ function stoicLogin(){
     const {challenge}=await stoicApi('/auth/key/challenge',{method:'POST',body:JSON.stringify({username:key.username})});
     const sig=nacl.sign.detached(unb64(challenge),unb64(key.secretKey));
     const r=await stoicApi('/auth/key/login',{method:'POST',body:JSON.stringify({username:key.username,signature:b64(sig)})});
-    await stoicSaveSession(r.token,r.user.username); render(); await stoicAfterLogin();
+    await stoicSaveSession(r.token,r.user.username); stoicResetAccountCaches(); render(); stoicWinRefresh(); await stoicAfterLogin();
   }catch(e){ alert(e.message); } };
   input.click();
 }
@@ -2211,7 +2260,7 @@ async function stoicRegister(){
     const a=document.createElement('a');
     a.href=URL.createObjectURL(new Blob([JSON.stringify(key,null,2)],{type:'application/json'}));
     a.download=`stoic-key-${username}.json`; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
-    await stoicSaveSession(r.token,r.user.username); render(); stoicCheckLegal();
+    await stoicSaveSession(r.token,r.user.username); stoicResetAccountCaches(); render(); stoicWinRefresh(); stoicCheckLegal();
     alert('Conta criada. Guarde o arquivo de chave baixado: perder a chave é perder a conta.');
     scheduleStoicBackup(true);
   }catch(e){ alert(e.message); }
@@ -2221,8 +2270,8 @@ async function stoicLogout(){
   await Store.set('stoic-token',null); await Store.set('stoic-username',null);
   stoicUser=null; stoicStatus='';
   chatConvs=null; chatMsgs=[]; chatFriend=null; chatDraft=''; chatUnread=0; chatError='';
-  if(nav.screen==='chat'||nav.screen==='chatThread') nav.screen='companies';
-  render();
+  chatThreadOpen=false; stoicWinTab='conta'; stoicResetAccountCaches();
+  render(); stoicWinRefresh();
 }
 async function stoicDevice(){
   let d=await Store.get('stoic-device');
@@ -2307,7 +2356,7 @@ async function initStoicBackup(){
 // Conversas so entre amigos aceitos; regras no servidor (/api/messages/*).
 // Logado pelo backup, o chat abre direto, sem pedir a chave de novo.
 let chatConvs=null, chatMsgs=[], chatFriend=null, chatDraft='', chatUnread=0,
-    chatError='', chatHasMore=false, chatPollTimer=null, chatSending=false;
+    chatError='', chatHasMore=false, chatPollTimer=null, chatSending=false, chatThreadOpen=false;
 const chatName=c=>(c&&c.displayName)||('@'+(c?c.username:''));
 const chatBadge=()=>chatUnread?` <span class="badge">${chatUnread>99?'99+':chatUnread}</span>`:'';
 function chatTime(iso){
@@ -2332,7 +2381,7 @@ function chatListHtml(){
     ? `<div class="card"><span class="muted">${esc(chatError)}</span><button data-action="chat-retry">Tentar de novo</button></div>`
     : '<p class="muted">Carregando conversas…</p>';
   if(!chatConvs.length) return `<div class="card"><strong>Nenhum amigo ainda</strong>
-    <span class="muted">O chat é só entre amigos aceitos da conta STOIC. Adicione amigos no app STOIC e eles aparecem aqui.</span></div>`;
+    <span class="muted">O chat é só entre amigos aceitos da conta STOIC. Adicione amigos na aba Amigos aqui da janela e eles aparecem aqui.</span></div>`;
   return chatConvs.map(c=>`
     <button class="card chat-row" data-action="open-thread" data-user="${esc(c.username)}">
       <span class="row"><strong>${esc(chatName(c))}</strong>${c.unread?`<span class="badge">${c.unread}</span>`:''}</span>
@@ -2350,22 +2399,23 @@ function chatMsgsHtml(){
 function chatPaintMsgs(scrollBottom){
   const el=document.getElementById('chat-msgs');
   if(!el) return;
-  const nearBottom=$scroll.scrollHeight-$scroll.scrollTop-$scroll.clientHeight<160;
+  const box=document.getElementById('stoic-win-body');
+  const nearBottom=!box||box.scrollHeight-box.scrollTop-box.clientHeight<160;
   el.innerHTML=chatMsgsHtml();
-  if(scrollBottom||nearBottom) $scroll.scrollTop=$scroll.scrollHeight;
+  if((scrollBottom||nearBottom)&&box) box.scrollTop=box.scrollHeight;
 }
 // Abrir a conversa marca as recebidas como lidas no servidor
 async function chatOpenThread(username){
-  nav.chatUser=username; nav.screen='chatThread';
-  chatMsgs=[]; chatFriend=null; chatDraft=''; chatHasMore=false;
-  render();
+  nav.chatUser=username; chatThreadOpen=true; stoicWinTab='chat'; stoicWinOpen=true;
+  chatMsgs=[]; chatFriend=null; chatDraft=''; chatHasMore=false; chatError='';
+  renderStoicWindow();
   try{
     const r=await stoicApi('/messages/with/'+encodeURIComponent(username),{},true);
-    if(nav.screen!=='chatThread'||nav.chatUser!==username) return;
+    if(!chatThreadOpen||nav.chatUser!==username) return;
     chatFriend=r.friend||null; chatMsgs=r.messages||[]; chatHasMore=chatMsgs.length>=100;
-    $top.innerHTML=`<button class="back" data-action="back">←</button><h1>${esc(chatFriend?chatName(chatFriend):('@'+username))}</h1>`;
+    renderStoicWindow();
     chatPaintMsgs(true);
-    chatLoadConvs().catch(()=>{});
+    chatLoadConvs().then(stoicWinBadge).catch(()=>{});
   }catch(e){
     chatError='Não consegui abrir a conversa agora.';
     const el=document.getElementById('chat-msgs');
@@ -2374,14 +2424,15 @@ async function chatOpenThread(username){
 }
 async function chatOlder(){
   if(!chatMsgs.length) return;
-  const before=chatMsgs[0].id, oldHeight=$scroll.scrollHeight;
+  const before=chatMsgs[0].id, box=document.getElementById('stoic-win-body'),
+        oldHeight=box?box.scrollHeight:0;
   try{
     const r=await stoicApi('/messages/with/'+encodeURIComponent(nav.chatUser)+'?before='+before,{},true);
     const page=r.messages||[];
     chatHasMore=page.length>=100;
     chatMsgs=chatMerge(chatMsgs,page);
     chatPaintMsgs(false);
-    $scroll.scrollTop+=$scroll.scrollHeight-oldHeight; // mantem a posicao de leitura
+    if(box) box.scrollTop+=box.scrollHeight-oldHeight; // mantem a posicao de leitura
   }catch{ alert('Não consegui carregar as mensagens anteriores.'); }
 }
 async function chatSend(){
@@ -2404,11 +2455,12 @@ async function chatSend(){
 // re-renderizar a tela toda, para nao perder foco nem o rascunho)
 async function chatTick(){
   if(!stoicUser||document.hidden) return;
+  const inThread = stoicWinOpen&&stoicWinTab==='chat'&&chatThreadOpen&&nav.chatUser;
   try{
-    if(nav.screen==='chatThread'&&nav.chatUser){
+    if(inThread){
       const user=nav.chatUser;
       const r=await stoicApi('/messages/with/'+encodeURIComponent(user),{},true);
-      if(nav.screen!=='chatThread'||nav.chatUser!==user) return;
+      if(!chatThreadOpen||nav.chatUser!==user) return;
       chatFriend=r.friend||chatFriend;
       const merged=chatMerge(chatMsgs,r.messages||[]);
       const changed=merged.length!==chatMsgs.length
@@ -2416,18 +2468,21 @@ async function chatTick(){
       chatMsgs=merged;
       if(changed) chatPaintMsgs(false);
       await chatLoadConvs();
+      stoicWinBadge();
     }else{
       const before=chatUnread;
       await chatLoadConvs();
       chatError='';
-      if(nav.screen==='chat'){
+      if(stoicWinOpen&&stoicWinTab==='chat'&&!chatThreadOpen){
         const el=document.getElementById('chat-list');
         if(el) el.innerHTML=chatListHtml();
-      }else if(chatUnread!==before&&nav.screen==='companies') render();
+      }
+      stoicWinBadge();
+      if(chatUnread!==before&&nav.screen==='companies'&&!stoicWinOpen) render();
     }
   }catch{
     chatError='Não consegui falar com o servidor STOIC agora.';
-    if(nav.screen==='chat'&&!chatConvs){
+    if(stoicWinOpen&&stoicWinTab==='chat'&&!chatThreadOpen&&!chatConvs){
       const el=document.getElementById('chat-list');
       if(el) el.innerHTML=chatListHtml();
     }
@@ -2441,23 +2496,23 @@ function startChatPolling(){
 // Com o teclado aberto, o corpo encolhe para a area visivel e o campo
 // de mensagem continua a vista (cabecalho parado, so o conteudo sobe)
 function chatFitViewport(){
-  if(window.visualViewport&&nav.screen==='chatThread')
-    document.body.style.height=window.visualViewport.height+'px';
-  else document.body.style.height='';
+  const el=document.getElementById('stoic-window');
+  if(!el) return;
+  // Com o teclado aberto a janela encolhe para a area visivel e o
+  // campo de mensagem continua a vista
+  el.style.height=(window.visualViewport&&stoicWinOpen&&chatThreadOpen)
+    ? window.visualViewport.height+'px' : '';
 }
 if(window.visualViewport) window.visualViewport.addEventListener('resize',chatFitViewport);
 
-function chatView(){
-  if(!stoicUser) return { title:'Chat STOIC', back:true, html:`
-    <div class="card"><strong>Chat com amigos</strong>
-    <span class="muted">Entre com a mesma chave dos meus outros apps: o chat usa a mesma conta do backup e não pede a chave de novo depois.</span></div>
-    ${stoicCard()}` };
-  return { title:'Chat STOIC', back:true, html:`
+// Aba Chat da janela: lista de conversas ou conversa aberta
+function stoicChatHtml(){
+  if(!chatThreadOpen) return `
     <span class="muted">Conversando como @${esc(stoicUser)} · só amigos aceitos</span>
-    <div id="chat-list" class="chat-list">${chatListHtml()}</div>` };
-}
-function chatThreadView(){
-  return { title:chatFriend?chatName(chatFriend):('@'+nav.chatUser), back:true, html:`
+    <div id="chat-list" class="chat-list">${chatListHtml()}</div>`;
+  return `
+    <div class="row"><button class="mini" data-action="chat-back">← Conversas</button>
+      <strong>${esc(chatFriend?chatName(chatFriend):('@'+nav.chatUser))}</strong><span></span></div>
     <div class="chat-wrap">
       <div id="chat-msgs" class="chat-msgs">${chatMsgsHtml()}</div>
       <div class="chat-composer">
@@ -2465,7 +2520,307 @@ function chatThreadView(){
                autocomplete="off" enterkeyhint="send" value="${esc(chatDraft)}">
         <button class="primary" data-action="chat-send">Enviar</button>
       </div>
-    </div>` };
+    </div>`;
+}
+
+/* ========== Janela STOIC (molde HIDRATE.SE, sem stoic-kit) ========== */
+// Uma entrada unica "STOIC" na tela inicial abre esta janela de tela
+// cheia com Conta / Amigos / Chat / Perfil / Feedback, badge de nao
+// lidas no Chat e descricao/status abaixo do container. Mesma
+// sessao/chave do backup; amigos/perfil/feedback pelos endpoints da
+// API STOIC (/friends, /users/search, /auth/profile, /feedback).
+const STOIC_TABS = [['conta','Conta'],['amigos','Amigos'],['chat','Chat'],['perfil','Perfil'],['feedback','Feedback']];
+let friendsData = null, friendsError = '', friendQuery = '', friendResults = null, friendsBusy = false;
+let profileData = null, profileName = '', profileStatus = '', profileMsg = '', profileError = '',
+    profileBusy = false, profileAvatarUrl = null;
+let feedbackType = 'bug', feedbackMsg = '', feedbackSent = false, feedbackError = '', feedbackBusy = false;
+const avatarCache = {}; // username -> objectURL da foto (ou null)
+
+function stoicResetAccountCaches(){
+  friendsData = null; friendsError = ''; friendResults = null;
+  profileData = null; profileName = ''; profileStatus = ''; profileMsg = ''; profileError = '';
+  if (profileAvatarUrl) { URL.revokeObjectURL(profileAvatarUrl); profileAvatarUrl = null; }
+  for (const k of Object.keys(avatarCache)) {
+    if (avatarCache[k]) URL.revokeObjectURL(avatarCache[k]);
+    delete avatarCache[k];
+  }
+}
+// Fora da conta, amigos/chat/perfil caem na Conta e pulam para a aba
+// pedida ao entrar (igual HIDRATE.SE). Feedback aceita anonimo.
+function stoicWinSection(){
+  return !stoicUser && stoicWinTab !== 'conta' && stoicWinTab !== 'feedback' ? 'conta' : stoicWinTab;
+}
+function openStoicWindow(tab){
+  stoicWinOpen = true;
+  if (tab) stoicWinTab = tab;
+  renderStoicWindow();
+  if (stoicWinSection() === 'amigos') stoicLoadFriends();
+  if (stoicWinSection() === 'perfil') stoicLoadProfile();
+  chatTick();
+}
+function closeStoicWindow(){
+  stoicWinOpen = false;
+  const el = document.getElementById('stoic-window');
+  if (el) { el.hidden = true; el.innerHTML = ''; el.style.height = ''; }
+  if (nav.screen === 'companies') render(); // badge da entrada atualizado
+}
+function stoicWinRefresh(){ if (stoicWinOpen) renderStoicWindow(); }
+function stoicWinBadge(){
+  const b = document.getElementById('stoic-chat-badge');
+  if (b) { b.hidden = !chatUnread; b.textContent = chatUnread > 99 ? '99+' : chatUnread; }
+}
+function renderStoicWindow(){
+  const el = document.getElementById('stoic-window');
+  if (!el || !stoicWinOpen) return;
+  const section = stoicWinSection();
+  const body = section === 'conta' ? stoicContaHtml()
+    : section === 'amigos' ? stoicFriendsHtml()
+    : section === 'chat' ? stoicChatHtml()
+    : section === 'perfil' ? stoicProfileHtml()
+    : stoicFeedbackHtml();
+  el.hidden = false;
+  el.innerHTML = `<div class="win">
+    <div class="win-head"><h2>STOIC</h2>
+      <button class="win-close" data-action="stoic-close" aria-label="voltar">‹</button></div>
+    <div class="win-box">
+      <div class="win-tabs">${STOIC_TABS.map(([k, label]) =>
+        `<button data-action="stoic-tab" data-tab="${k}" class="${section === k ? 'on' : ''}">${label}${
+          k === 'chat' ? `<span class="badge" id="stoic-chat-badge" ${chatUnread ? '' : 'hidden'}>${chatUnread > 99 ? '99+' : chatUnread}</span>` : ''
+        }</button>`).join('')}</div>
+      <div class="win-body" id="stoic-win-body">${body}</div>
+    </div>
+    ${section === 'chat' && chatThreadOpen ? '' : `<div class="win-about">
+      <span class="muted">Sua conta STOIC guarda o backup do Gerente GLP e conecta você com seus amigos nos meus outros apps, com a mesma chave.</span>
+      <span class="status" id="stoic-win-status">${esc(stoicStatusText())}</span></div>`}
+  </div>`;
+  stoicLoadAvatars();
+  chatFitViewport();
+  if (section === 'chat' && chatThreadOpen) {
+    const box = document.getElementById('stoic-win-body');
+    if (box) box.scrollTop = box.scrollHeight; // conversa abre na ultima mensagem
+  }
+}
+
+// Foto de outro usuario precisa do token: baixa e vira objectURL
+async function stoicAvatarUrl(username){
+  if (username in avatarCache) return avatarCache[username];
+  try {
+    const token = await stoicToken();
+    const r = await fetch(`${STOIC_API}/users/${encodeURIComponent(username)}/avatar`,
+      { headers: { Authorization: 'Bearer ' + token } });
+    avatarCache[username] = r.ok ? URL.createObjectURL(await r.blob()) : null;
+  } catch { avatarCache[username] = null; }
+  return avatarCache[username];
+}
+function stoicLoadAvatars(){
+  document.querySelectorAll('img[data-avatar]').forEach(async img => {
+    const url = await stoicAvatarUrl(img.dataset.avatar);
+    if (url && img.isConnected) img.src = url;
+  });
+}
+const stoicInitial = person => esc(((person.displayName || person.username || '?').trim()[0] || '?').toUpperCase());
+function stoicPersonHtml(person, actionsHtml){
+  return `<div class="card stoic-person">
+    <span class="stoic-avatar">${person.hasAvatar
+      ? `<img data-avatar="${esc(person.username)}" alt="">` : stoicInitial(person)}</span>
+    <span class="who"><strong>${esc(person.displayName || ('@' + person.username))}${person.isAdmin ? ' 👑' : ''}</strong>
+      <span class="muted">@${esc(person.username)}${person.status ? ' · ' + esc(person.status) : ''}</span></span>
+    <span class="acts">${actionsHtml}</span></div>`;
+}
+
+/* ----- Amigos ----- */
+async function stoicLoadFriends(){
+  if (!stoicUser) return;
+  try {
+    const [f, r] = await Promise.all([
+      stoicApi('/friends', {}, true),
+      stoicApi('/friends/requests', {}, true),
+    ]);
+    friendsData = { friends: f.friends || [], received: r.received || [], sent: r.sent || [] };
+    friendsError = '';
+  } catch { friendsError = 'Não consegui carregar os amigos agora.'; }
+  if (stoicWinOpen && stoicWinSection() === 'amigos') renderStoicWindow();
+}
+async function stoicSearchFriends(){
+  const q = friendQuery.trim();
+  if (q.length < 2) { friendResults = []; renderStoicWindow(); return; }
+  friendsBusy = true; renderStoicWindow();
+  try {
+    const r = await stoicApi('/users/search?q=' + encodeURIComponent(q), {}, true);
+    friendResults = r.users || [];
+    friendsError = '';
+  } catch { friendsError = 'Não consegui buscar agora.'; }
+  friendsBusy = false;
+  if (stoicWinOpen && stoicWinSection() === 'amigos') renderStoicWindow();
+}
+async function stoicFriendAction(fn){
+  if (friendsBusy) return;
+  friendsBusy = true;
+  try { await fn(); friendsError = ''; }
+  catch (e) { friendsError = e.message || 'Não deu certo agora.'; }
+  friendsBusy = false;
+  await stoicLoadFriends();
+  if (friendResults && friendQuery.trim().length >= 2) await stoicSearchFriends();
+  else if (stoicWinOpen && stoicWinSection() === 'amigos') renderStoicWindow();
+  chatTick();
+}
+function stoicFriendsHtml(){
+  const search = `<div class="card"><strong>Adicionar amigo</strong>
+    <div class="row"><input id="friend-q" type="text" placeholder="ex.: crcsdev" autocomplete="off"
+      enterkeyhint="search" value="${esc(friendQuery)}">
+    <button class="primary" data-action="friend-search" ${friendsBusy ? 'disabled' : ''}>Buscar</button></div>
+    ${friendsError ? `<span class="muted">${esc(friendsError)}</span>` : ''}</div>`;
+  const results = friendResults === null ? '' : friendResults.length
+    ? friendResults.map(u => stoicPersonHtml(u,
+        u.friendshipStatus === 'aceito'
+          ? `<button class="mini" data-action="friend-chat" data-user="${esc(u.username)}">Conversar</button>`
+          : u.friendshipStatus === 'pendente' && u.incomingRequest
+            ? `<button class="mini" data-action="friend-accept" data-id="${u.friendshipId}">Aceitar</button>`
+            : u.friendshipStatus === 'pendente'
+              ? '<span class="muted">Pendente</span>'
+              : `<button class="mini" data-action="friend-add" data-user="${esc(u.username)}">Adicionar</button>`
+      )).join('')
+    : '<p class="muted">Ninguém encontrado com esse nome.</p>';
+  if (!friendsData) return search + results + '<p class="muted">Carregando amigos…</p>';
+  const received = friendsData.received.length
+    ? '<strong>Pedidos recebidos</strong>' + friendsData.received.map(r => stoicPersonHtml(r,
+        `<button class="mini" data-action="friend-accept" data-id="${r.friendshipId}">Aceitar</button>
+         <button class="mini danger" data-action="friend-reject" data-id="${r.friendshipId}">Recusar</button>`)).join('')
+    : '';
+  const sent = friendsData.sent.length
+    ? '<strong>Pedidos enviados</strong>' + friendsData.sent.map(r => stoicPersonHtml(r,
+        `<button class="mini danger" data-action="friend-cancel" data-id="${r.friendshipId}">Cancelar</button>`)).join('')
+    : '';
+  const friends = friendsData.friends.length
+    ? '<strong>Amigos</strong>' + friendsData.friends.map(f => stoicPersonHtml(f,
+        `<button class="mini" data-action="friend-chat" data-user="${esc(f.username)}">Conversar</button>
+         <button class="mini danger" data-action="friend-remove" data-id="${f.friendshipId}" data-user="${esc(f.username)}">Remover</button>`)).join('')
+    : '<p class="muted">Nenhum amigo ainda. Busque pelo username da pessoa e toque em Adicionar.</p>';
+  return search + results + received + sent + friends;
+}
+
+/* ----- Perfil ----- */
+async function stoicLoadProfile(){
+  if (!stoicUser) return;
+  try {
+    const r = await stoicApi('/auth/profile', {}, true);
+    profileData = r.profile;
+    profileName = profileData.displayName || '';
+    profileStatus = profileData.status || '';
+    profileError = '';
+    if (profileAvatarUrl) { URL.revokeObjectURL(profileAvatarUrl); profileAvatarUrl = null; }
+    if (profileData.hasAvatar) {
+      const token = await stoicToken();
+      const resp = await fetch(`${STOIC_API}/auth/profile/avatar`,
+        { headers: { Authorization: 'Bearer ' + token } });
+      if (resp.ok) profileAvatarUrl = URL.createObjectURL(await resp.blob());
+    }
+  } catch { profileError = 'Não consegui carregar o perfil agora.'; }
+  if (stoicWinOpen && stoicWinSection() === 'perfil') renderStoicWindow();
+}
+function stoicProfileHtml(){
+  if (!profileData) return profileError
+    ? `<div class="card"><span class="muted">${esc(profileError)}</span><button data-action="profile-retry">Tentar de novo</button></div>`
+    : '<p class="muted">Carregando perfil…</p>';
+  return `<div class="card" style="align-items:center">
+      <span class="stoic-avatar big">${profileAvatarUrl
+        ? `<img src="${profileAvatarUrl}" alt="Foto de perfil">` : stoicInitial(profileData)}</span>
+      <strong>@${esc(profileData.username)}${profileData.isAdmin ? ' 👑' : ''}</strong>
+      <div class="btns" style="align-self:stretch">
+        <button data-action="profile-photo" ${profileBusy ? 'disabled' : ''}>Escolher foto (até 256 KB)</button>
+        ${profileData.hasAvatar ? `<button class="danger" data-action="profile-photo-remove" ${profileBusy ? 'disabled' : ''}>Remover foto</button>` : ''}
+      </div></div>
+    <label>Nome de exibição<input id="profile-name" type="text" maxlength="60"
+      placeholder="Como seu nome aparece nos apps" value="${esc(profileName)}"></label>
+    <label>Status<input id="profile-status" type="text" maxlength="100"
+      placeholder="Ex.: disponível, ocupado, estudando..." value="${esc(profileStatus)}"></label>
+    ${profileMsg ? `<span class="muted">${esc(profileMsg)}</span>` : ''}
+    ${profileError ? `<span style="color:var(--danger)">${esc(profileError)}</span>` : ''}
+    <button class="primary" data-action="profile-save" ${profileBusy ? 'disabled' : ''}>${profileBusy ? 'Salvando...' : 'Salvar perfil'}</button>`;
+}
+async function stoicProfileSave(){
+  if (profileBusy) return;
+  profileBusy = true; profileMsg = ''; profileError = ''; renderStoicWindow();
+  try {
+    const r = await stoicApi('/auth/profile', { method: 'PUT', body: JSON.stringify({
+      displayName: profileName.trim() || null,
+      status: profileStatus.trim() || null,
+    }) }, true);
+    profileData = r.profile;
+    profileMsg = 'Perfil salvo na conta.';
+  } catch (e) { profileError = e.message || 'Não consegui salvar agora.'; }
+  profileBusy = false; renderStoicWindow();
+}
+function stoicProfilePhoto(){
+  const input = document.createElement('input');
+  input.type = 'file'; input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    if (file.size > 256 * 1024) { alert('Foto muito grande: use uma imagem de até 256 KB.'); return; }
+    profileBusy = true; profileMsg = ''; profileError = ''; renderStoicWindow();
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      const r = await stoicApi('/auth/profile', { method: 'PUT', body: JSON.stringify({
+        avatarBase64: String(dataUrl).split(',')[1],
+        avatarMime: file.type,
+      }) }, true);
+      profileData = r.profile;
+      delete avatarCache[stoicUser];
+      profileMsg = 'Foto salva na conta.';
+      profileBusy = false;
+      await stoicLoadProfile();
+      profileMsg = 'Foto salva na conta.';
+      renderStoicWindow();
+    } catch (e) {
+      profileError = e.message || 'Não consegui salvar a foto.';
+      profileBusy = false; renderStoicWindow();
+    }
+  };
+  input.click();
+}
+async function stoicProfilePhotoRemove(){
+  if (profileBusy || !confirm('Remover a foto de perfil da conta?')) return;
+  profileBusy = true; profileMsg = ''; profileError = ''; renderStoicWindow();
+  try {
+    const r = await stoicApi('/auth/profile',
+      { method: 'PUT', body: JSON.stringify({ avatarBase64: null, avatarMime: null }) }, true);
+    profileData = r.profile;
+    delete avatarCache[stoicUser];
+    if (profileAvatarUrl) { URL.revokeObjectURL(profileAvatarUrl); profileAvatarUrl = null; }
+    profileMsg = 'Foto removida.';
+  } catch (e) { profileError = e.message || 'Não consegui remover a foto.'; }
+  profileBusy = false; renderStoicWindow();
+}
+
+/* ----- Feedback ----- */
+function stoicFeedbackHtml(){
+  const types = [['bug', 'Bug'], ['ideia', 'Ideia'], ['outro', 'Outro']];
+  return `<p class="muted">Achou um bug ou teve uma ideia? Escreve aqui que chega direto para o desenvolvedor, como uma issue.</p>
+    <div class="chips">${types.map(([value, label]) =>
+      `<button data-action="feedback-type" data-type="${value}" class="${feedbackType === value ? 'on' : ''}">${label}</button>`).join('')}</div>
+    <textarea id="feedback-msg" rows="6" maxlength="2000"
+      placeholder="Descreve o problema ou a ideia...">${esc(feedbackMsg)}</textarea>
+    ${feedbackSent ? '<span>Feedback enviado. Obrigado!</span>' : ''}
+    ${feedbackError ? `<span style="color:var(--danger)">${esc(feedbackError)}</span>` : ''}
+    <button class="primary" data-action="feedback-send" ${feedbackBusy ? 'disabled' : ''}>${feedbackBusy ? 'Enviando...' : 'Enviar feedback'}</button>`;
+}
+async function stoicFeedbackSend(){
+  if (feedbackBusy || !feedbackMsg.trim()) return;
+  feedbackBusy = true; feedbackSent = false; feedbackError = ''; renderStoicWindow();
+  try {
+    // Com login o servidor grava o username; sem login vai anonimo
+    await stoicApi('/feedback', { method: 'POST', body: JSON.stringify({
+      app: STOIC_APP, type: feedbackType, message: feedbackMsg.trim(),
+    }) }, true);
+    feedbackMsg = ''; feedbackSent = true;
+  } catch (e) { feedbackError = e.message || 'Falha ao enviar.'; }
+  feedbackBusy = false; renderStoicWindow();
 }
 
 /* ========== View helpers ========== */
@@ -2550,8 +2905,7 @@ function companiesView() {
         <button data-action="export">Exportar backup</button>
         <button data-action="import">Importar backup</button>
       </div>
-      <button data-action="open-chat">Chat com amigos${chatBadge()}</button>
-      ${stoicCard()}`
+      <button data-action="open-stoic">STOIC${chatBadge()}</button>`
   };
 }
 
@@ -3084,10 +3438,9 @@ function productView() {
 
 const views = {
   companies: companiesView, company: companyView, product: productView,
-  catalog: catalogView, catalogItem: catalogItemView, compare: compareView,
-  chat: chatView, chatThread: chatThreadView
+  catalog: catalogView, catalogItem: catalogItemView, compare: compareView
 };
-const BACK = { company: 'companies', product: 'company', catalog: 'companies', catalogItem: 'catalog', compare: 'companies', chat: 'companies', chatThread: 'chat' };
+const BACK = { company: 'companies', product: 'company', catalog: 'companies', catalogItem: 'catalog', compare: 'companies' };
 
 let lastViewKey = '';
 function render() {
@@ -3102,10 +3455,7 @@ function render() {
   const key = [nav.screen, nav.cid, nav.pid, nav.catId, nav.chatUser].join('|');
   if (key !== lastViewKey) { $scroll.scrollTop = 0; lastViewKey = key; } // new screen -> start at the top
   $top.innerHTML = `${v.back ? '<button class="back" data-action="back">←</button>' : ''}<h1>${esc(v.title)}</h1>`;
-  $app.style.minHeight = nav.screen === 'chatThread' ? '100%' : '';
   $app.innerHTML = v.html;
-  chatFitViewport();
-  if (nav.screen === 'chatThread') $scroll.scrollTop = $scroll.scrollHeight; // conversa abre na ultima mensagem
 }
 
 /* ========== Actions (dispatched via data-action) ========== */
@@ -3313,11 +3663,41 @@ const actions = {
   'stoic-logout': stoicLogout,
   'stoic-backup-now': () => stoicBackup(true),
   'stoic-load': () => stoicLoadRemote(true),
-  'open-chat'() { nav.screen = 'chat'; render(); chatTick(); },
+  'open-stoic': () => openStoicWindow(),
+  'stoic-close': closeStoicWindow,
+  'stoic-tab'(d) {
+    stoicWinTab = d.tab;
+    if (d.tab !== 'chat') chatThreadOpen = false;
+    renderStoicWindow();
+    if (stoicWinSection() === 'amigos') stoicLoadFriends();
+    if (stoicWinSection() === 'perfil') stoicLoadProfile();
+    if (d.tab === 'chat') chatTick();
+  },
   'open-thread': d => chatOpenThread(d.user),
+  'chat-back'() { chatThreadOpen = false; renderStoicWindow(); chatTick(); },
   'chat-send': chatSend,
   'chat-older': chatOlder,
-  'chat-retry'() { chatError=''; if (nav.screen === 'chatThread') chatOpenThread(nav.chatUser); else { render(); chatTick(); } }
+  'chat-retry'() { chatError=''; if (chatThreadOpen) chatOpenThread(nav.chatUser); else { renderStoicWindow(); chatTick(); } },
+  'friend-search': stoicSearchFriends,
+  'friend-add': d => stoicFriendAction(() =>
+    stoicApi('/friends/request', { method: 'POST', body: JSON.stringify({ username: d.user }) }, true)),
+  'friend-accept': d => stoicFriendAction(() =>
+    stoicApi(`/friends/${d.id}/accept`, { method: 'POST' }, true)),
+  'friend-reject': d => stoicFriendAction(() =>
+    stoicApi(`/friends/${d.id}/reject`, { method: 'POST' }, true)),
+  'friend-cancel': d => stoicFriendAction(() =>
+    stoicApi(`/friends/${d.id}`, { method: 'DELETE' }, true)),
+  'friend-remove': d => {
+    if (!confirm(`Remover @${d.user} dos amigos?`)) return;
+    stoicFriendAction(() => stoicApi(`/friends/${d.id}`, { method: 'DELETE' }, true));
+  },
+  'friend-chat': d => chatOpenThread(d.user),
+  'profile-retry': stoicLoadProfile,
+  'profile-save': stoicProfileSave,
+  'profile-photo': stoicProfilePhoto,
+  'profile-photo-remove': stoicProfilePhotoRemove,
+  'feedback-type'(d) { feedbackType = d.type; renderStoicWindow(); },
+  'feedback-send': stoicFeedbackSend
 };
 
 /* ========== Events ========== */
@@ -3327,15 +3707,24 @@ document.addEventListener('click', e => {
   if (el && actions[el.dataset.action]) actions[el.dataset.action](el.dataset);
 });
 
-$app.addEventListener('input', e => {
+document.addEventListener('input', e => {
   if (e.target.id === 'chat-input') chatDraft = e.target.value;
+  else if (e.target.id === 'friend-q') friendQuery = e.target.value;
+  else if (e.target.id === 'profile-name') profileName = e.target.value;
+  else if (e.target.id === 'profile-status') profileStatus = e.target.value;
+  else if (e.target.id === 'feedback-msg') feedbackMsg = e.target.value;
 });
-$app.addEventListener('keydown', e => {
+document.addEventListener('keydown', e => {
   if (e.target.id === 'chat-input' && e.key === 'Enter') { e.preventDefault(); chatSend(); }
+  else if (e.target.id === 'friend-q' && e.key === 'Enter') { e.preventDefault(); stoicSearchFriends(); }
 });
-$app.addEventListener('focusin', e => {
+document.addEventListener('focusin', e => {
   if (e.target.id === 'chat-input')
-    setTimeout(() => { chatFitViewport(); e.target.scrollIntoView({ block: 'nearest' }); $scroll.scrollTop = $scroll.scrollHeight; }, 300);
+    setTimeout(() => {
+      chatFitViewport();
+      const box = document.getElementById('stoic-win-body');
+      if (box) box.scrollTop = box.scrollHeight;
+    }, 300);
 });
 
 // Filters (cash date, team month, movement dates, metrics, finance, comparison) write straight into nav
