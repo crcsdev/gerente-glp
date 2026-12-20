@@ -1,6 +1,6 @@
 // Network-first with cache fallback, so the app works offline and updates when online.
 // The PDF library is pre-cached (best effort) so exporting also works offline.
-const CACHE = 'gerente-glp-v6';
+const CACHE = 'gerente-glp-v7';
 const ASSETS = ['./', './index.html', './manifest.json', './stoic-nacl.js', './icon-192.png', './icon-512.png', './apple-icon.png'];
 const PDF_LIB = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
 

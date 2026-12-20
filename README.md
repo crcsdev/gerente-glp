@@ -10,3 +10,7 @@ Meu controle de estoque, vendas e caixa para operação de GLP. Funciona offline
 ## Chat
 
 - Logado com a minha chave STOIC, converso com os meus amigos aceitos da mesma conta pelo botão "Chat com amigos", sem entrar de novo. O botão mostra quantas mensagens não li.
+
+## Idioma
+
+Interface só em português, sem seletor de idioma: o `<html lang="pt-BR">` fixo é o correto (registrado em 20/12/2026, com teste em `tests/lang.test.mjs`). Se ganhar inglês um dia, o lang passa a seguir o idioma salvo no boot e na troca, como nos outros aplicativos.
