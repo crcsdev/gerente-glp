@@ -2,6 +2,7 @@ name: Deploy Gerente GLP (main)
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -12,9 +13,9 @@ jobs:
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh
-          echo "${{ secrets.SERVER_SSH_KEY }}" > ~/.ssh/id_rsa
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_rsa
           chmod 600 ~/.ssh/id_rsa
           ssh-keyscan -H "${{ secrets.SERVER_IP }}" >> ~/.ssh/known_hosts
       - name: Deploy via rsync
         run: |
-          rsync -az --delete --chmod=D755,F644 --exclude=.git --exclude=.github --exclude=README.md --exclude=LICENSE --exclude=tests --exclude=docs ./ "${{ secrets.SERVER_USER }}@${{ secrets.SERVER_IP }}:/var/www/GLP/"
+          rsync -az --delete --chmod=D755,F644 --exclude=.git --exclude=.github --exclude=README.md --exclude=LICENSE --exclude=tests --exclude=docs ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.SERVER_IP }}:/var/www/GLP/"
