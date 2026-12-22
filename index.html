@@ -7,6 +7,19 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#0f766e">
+<script>
+  // Tema salvo antes da pintura: manual ja vale na primeira
+  // pintura (sem piscar/alternar ao abrir); "aparelho" segue o
+  // sistema. Preferencia so deste aparelho (glp-theme).
+  try {
+    var glpTheme = localStorage.getItem('glp-theme');
+    var glpDark = glpTheme === 'dark' ||
+      (glpTheme !== 'light' && window.matchMedia &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = glpDark ? 'dark' : 'light';
+    document.documentElement.style.colorScheme = glpDark ? 'dark' : 'light';
+  } catch (e) { /* sem localStorage: claro, o app corrige */ }
+</script>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Gerente GLP">
@@ -55,8 +68,15 @@
 </script>
 <style>
   :root {
+    color-scheme: light;
     --bg: #f4f6f8; --card: #fff; --ink: #1f2933; --muted: #6b7785;
     --brand: #0f766e; --danger: #b42318; --ok: #15803d; --line: #e2e8f0;
+  }
+  /* Tema escuro: gemeo do claro, mesmo teal de marca. */
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #101816; --card: #1a2422; --ink: #e6efec; --muted: #9db3ad;
+    --brand: #0f766e; --danger: #f97066; --ok: #4ade80; --line: #2c3a37;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -69,13 +89,17 @@
   /* Header grows under the translucent status bar (safe-area inset), so no blur band appears */
   header { flex: none; display: flex; align-items: center; gap: 8px; background: var(--brand); color: #fff;
            padding: calc(12px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) 12px calc(16px + env(safe-area-inset-left)); }
-  header h1 { font-size: 1.1rem; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header h1 { font-size: 1.1rem; margin: 0; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header select#theme-select { flex: none; width: auto; min-height: 44px; padding: 6px 8px;
+           border: 1px solid rgba(255,255,255,.55); border-radius: 8px;
+           background: transparent; color: #fff; font: inherit; font-size: .9rem; }
+  header select#theme-select option { color: #1f2933; }
   main { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: none; -webkit-overflow-scrolling: touch; }
   #app { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px;
          padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
 
   button { font: inherit; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px;
-           background: #fff; color: var(--ink); cursor: pointer; }
+           background: var(--card); color: var(--ink); cursor: pointer; }
   button.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
   button.danger { color: var(--danger); }
   button.mini { padding: 4px 10px; font-size: .85rem; border-radius: 8px; }
@@ -118,6 +142,7 @@
   .hbar i.neg { background: var(--danger); }
 
   dialog { border: 0; border-radius: 14px; padding: 16px; width: min(92vw, 420px);
+           background: var(--card); color: var(--ink);
            max-height: 90vh; overflow-x: hidden; overflow-y: auto; }
   dialog::backdrop { background: rgba(0, 0, 0, .4); }
   dialog form { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
@@ -126,7 +151,7 @@
   label.check { flex-direction: row; align-items: center; gap: 8px; }
   /* 16px minimum prevents iOS Safari from zooming on focus; width rules stop horizontal overflow */
   input, select, textarea { font: inherit; font-size: 16px; padding: 10px; border: 1px solid var(--line);
-                            border-radius: 8px; color: var(--ink); background: #fff;
+                            border-radius: 8px; color: var(--ink); background: var(--card);
                             width: 100%; min-width: 0; max-width: 100%; }
   textarea { resize: vertical; }
   input[type=date], input[type=month] { -webkit-appearance: none; appearance: none; min-height: 44px; }
@@ -217,6 +242,40 @@
 'use strict';
 
 const APP_NAME = 'Gerente GLP';
+
+/* ========== Tema claro/escuro/aparelho ==========
+   Manual vence sempre e ja vale na primeira pintura (boot no
+   <head>); aparelho acompanha o sistema ao vivo. Preferencia so
+   deste aparelho (localStorage glp-theme), nunca sincroniza. */
+const THEME_KEY = 'glp-theme';
+const parseThemePreference = saved =>
+  ['light', 'dark', 'system'].includes(saved) ? saved : null;
+const resolveThemeMode = (preference, systemDark) =>
+  preference === 'system' ? (systemDark ? 'dark' : 'light') : preference;
+let themePreference = 'system';
+try {
+  themePreference = parseThemePreference(localStorage.getItem(THEME_KEY)) || 'system';
+} catch { /* sem localStorage: aparelho */ }
+const themeQuery = window.matchMedia
+  ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+function applyTheme() {
+  const mode = resolveThemeMode(themePreference,
+    !!(themeQuery && themeQuery.matches));
+  document.documentElement.dataset.theme = mode;
+  document.documentElement.style.colorScheme = mode;
+}
+if (themeQuery && themeQuery.addEventListener) {
+  themeQuery.addEventListener('change', applyTheme);
+}
+document.addEventListener('change', e => {
+  if (e.target.id !== 'theme-select') return;
+  const next = parseThemePreference(e.target.value);
+  if (!next) return;
+  themePreference = next;
+  try { localStorage.setItem(THEME_KEY, next); } catch { /* idem */ }
+  applyTheme();
+});
+applyTheme();
 
 /* ========== Storage (IndexedDB, key-value store) ========== */
 const Store = {
@@ -3722,7 +3781,12 @@ function render() {
   }
   const key = [nav.screen, nav.cid, nav.pid, nav.catId, nav.chatUser].join('|');
   if (key !== lastViewKey) { $scroll.scrollTop = 0; lastViewKey = key; } // new screen -> start at the top
-  $top.innerHTML = `${v.back ? '<button class="back" data-action="back">←</button>' : ''}<h1>${esc(v.title)}</h1>`;
+  $top.innerHTML = `${v.back ? '<button class="back" data-action="back">←</button>' : ''}<h1>${esc(v.title)}</h1>` +
+    `<select id="theme-select" aria-label="Tema">` +
+    [['system', 'Aparelho'], ['light', 'Claro'], ['dark', 'Escuro']]
+      .map(([value, label]) =>
+        `<option value="${value}"${value === themePreference ? ' selected' : ''}>${label}</option>`)
+      .join('') + `</select>`;
   $app.innerHTML = v.html;
 }
 
