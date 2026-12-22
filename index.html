@@ -2179,13 +2179,211 @@ try { if (window.nacl && crypto.getRandomValues) nacl.setPRNG((x,n)=>crypto.getR
 const b64 = bytes => { let b=''; for (let i=0;i<bytes.length;i+=0x8000) b+=String.fromCharCode(...bytes.subarray(i,i+0x8000)); return btoa(b); };
 const unb64 = t => Uint8Array.from(atob(t), c=>c.charCodeAt(0));
 async function stoicToken(){ return Store.get('stoic-token'); }
-async function stoicApi(path, opts={}, auth=false){
+/* Sessao longa renovavel (refresh-v1): acesso de 1h + refresh de
+   365 dias deslizante guardado separado no IndexedDB. Login e
+   registro pedem sessionMode; a renovacao rotaciona o refresh no
+   servidor, sessao legada valida migra pelo upgrade sem deslogar
+   e o logout revoga no servidor. Renova antes de vencer e, num
+   401, renova uma vez e repete o pedido uma vez (single-flight:
+   chat, backup e amigos esperam a mesma renovacao). */
+const STOIC_SESSION_MODE = 'refresh-v1';
+const STOIC_REFRESH_LEAD_MS = 60 * 1000;
+let stoicRefresh = null, stoicTokenExpiresAt = null,
+    stoicRefreshExpiresAt = null, stoicSessionPromise = null,
+    stoicRefreshTimer = null, stoicSessionCooldownUntil = 0;
+function stoicParseExpiry(value){
+  if(value == null) return null;
+  if(typeof value === 'number' && Number.isFinite(value))
+    return value > 1e12 ? value : value * 1000;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function stoicFirstExpiry(source, names){
+  for(const name of names){
+    const parsed = stoicParseExpiry(source?.[name]);
+    if(parsed) return parsed;
+  }
+  return null;
+}
+function stoicSessionFields(data){
+  const source = (data && data.session) || data || {};
+  return {
+    token: source.token || source.accessToken || null,
+    refreshToken: source.refreshToken || null,
+    tokenExpiresAt: stoicFirstExpiry(source, [
+      'tokenExpiresAt','accessTokenExpiresAt','expiresAt',
+      'tokenExpires','accessExpiresAt']),
+    refreshExpiresAt: stoicFirstExpiry(source, [
+      'refreshTokenExpiresAt','refreshExpiresAt',
+      'refreshTokenExpires','refreshExpires'])
+  };
+}
+async function stoicPersistSession(){
+  await Store.set('stoic-refresh-token', stoicRefresh);
+  await Store.set('stoic-token-expires-at',
+    stoicTokenExpiresAt
+      ? new Date(stoicTokenExpiresAt).toISOString() : null);
+  await Store.set('stoic-refresh-expires-at',
+    stoicRefreshExpiresAt
+      ? new Date(stoicRefreshExpiresAt).toISOString() : null);
+}
+function stoicScheduleRefresh(){
+  if(stoicRefreshTimer) clearTimeout(stoicRefreshTimer);
+  stoicRefreshTimer = null;
+  if(!stoicRefresh) return;
+  const delay = stoicTokenExpiresAt
+    ? Math.max(0, stoicTokenExpiresAt - STOIC_REFRESH_LEAD_MS - Date.now())
+    : 45 * 60 * 1000;
+  stoicRefreshTimer = setTimeout(() => {
+    stoicRefreshTimer = null;
+    stoicEnsureFresh(true).catch(() => {
+      if(stoicRefresh && !stoicRefreshTimer){
+        stoicRefreshTimer = setTimeout(() => {
+          stoicRefreshTimer = null;
+          stoicEnsureFresh(true).catch(() => {});
+        }, 5 * 60 * 1000);
+      }
+    });
+  }, delay);
+}
+async function stoicApplySession(data, username, keepRefresh=false){
+  const fields = stoicSessionFields(data);
+  if(fields.token) await Store.set('stoic-token', fields.token);
+  if(fields.refreshToken || !keepRefresh)
+    stoicRefresh = fields.refreshToken;
+  stoicTokenExpiresAt = fields.tokenExpiresAt;
+  stoicRefreshExpiresAt =
+    fields.refreshExpiresAt || stoicRefreshExpiresAt;
+  if(username){
+    await Store.set('stoic-username', username);
+    stoicUser = username;
+  }
+  stoicSessionCooldownUntil = 0;
+  await stoicPersistSession();
+  stoicScheduleRefresh();
+  return fields;
+}
+function stoicSessionDeadError(){
+  const error = new Error(
+    'Sessão expirada. Entre de novo com sua chave.');
+  error.status = 401;
+  error.code = 'session_expired';
+  return error;
+}
+// Sessao vencida/revogada: limpa local e pede a chave uma vez
+// (sem usuario, chat/backup param de tentar sozinhos).
+async function stoicSessionDead(){
+  stoicRefresh = null;
+  stoicTokenExpiresAt = null;
+  stoicRefreshExpiresAt = null;
+  if(stoicRefreshTimer) clearTimeout(stoicRefreshTimer);
+  stoicRefreshTimer = null;
+  await Store.set('stoic-token', null);
+  await Store.set('stoic-username', null);
+  await stoicPersistSession();
+  stoicUser = null;
+  stoicStatus = 'sessão expirada — entre de novo com sua chave';
+  stoicHideLegal();
+  try { render(); stoicWinRefresh(); } catch {}
+}
+function stoicRenewSession(kind){
+  if(stoicSessionPromise) return stoicSessionPromise;
+  stoicSessionPromise = (async () => {
+    try {
+      const data = kind === 'refresh'
+        ? await stoicRawApi('/auth/session/refresh',
+            { method:'POST',
+              body: JSON.stringify({ refreshToken: stoicRefresh }) })
+        : await stoicRawApi('/auth/session/upgrade',
+            { method:'POST', body: JSON.stringify({}) }, true);
+      if(!stoicSessionFields(data).token)
+        throw stoicSessionDeadError();
+      await stoicApplySession(data, stoicUser, kind === 'refresh');
+      return true;
+    } catch(error) {
+      if(error.status === 401 || error.status === 403){
+        await stoicSessionDead();
+        throw stoicSessionDeadError();
+      }
+      stoicSessionCooldownUntil = Date.now() +
+        (error.status === 404 || error.status === 405
+          ? 60 * 60 * 1000 : 60 * 1000);
+      throw error;
+    } finally {
+      stoicSessionPromise = null;
+    }
+  })();
+  return stoicSessionPromise;
+}
+async function stoicEnsureFresh(force=false){
+  const token = await stoicToken();
+  if(!token && !stoicRefresh) return;
+  if(stoicRefresh){
+    const nearExpiry = !token || (stoicTokenExpiresAt &&
+      stoicTokenExpiresAt - Date.now() <= STOIC_REFRESH_LEAD_MS);
+    if(!force && !nearExpiry) return;
+    if(!force && Date.now() < stoicSessionCooldownUntil) return;
+    try {
+      await stoicRenewSession('refresh');
+    } catch(error) {
+      if(error.status === 401 || !token || force) throw error;
+    }
+    return;
+  }
+  if(token && Date.now() >= stoicSessionCooldownUntil){
+    try {
+      await stoicRenewSession('upgrade');
+    } catch(error) {
+      if(error.status === 401) throw error;
+    }
+  }
+}
+async function stoicRawApi(path, opts={}, auth=false){
   const headers={'Content-Type':'application/json', ...(opts.headers||{})};
   if(auth){ const t=await stoicToken(); if(t) headers.Authorization='Bearer '+t; }
   const r=await fetch(STOIC_API+path,{...opts,headers});
   const d=await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(d.error||d.message||('STOIC '+r.status));
+  if(!r.ok){
+    const error = new Error(d.error||d.message||('STOIC '+r.status));
+    error.status = r.status;
+    error.code = d.code || null;
+    throw error;
+  }
   return d;
+}
+async function stoicApi(path, opts={}, auth=false, retried=false){
+  if(auth) await stoicEnsureFresh();
+  try {
+    return await stoicRawApi(path, opts, auth);
+  } catch(error) {
+    if(auth && error.status === 401 && !retried){
+      if(stoicRefresh){
+        stoicSessionCooldownUntil = 0;
+        await stoicRenewSession('refresh');
+        return stoicApi(path, opts, auth, true);
+      }
+      if(await stoicToken()) await stoicSessionDead();
+    }
+    throw error;
+  }
+}
+// Fetch autenticado fora do stoicApi (download/upload/avatar), com
+// a mesma renovacao antes de vencer e repeticao unica no 401.
+async function stoicFetch(path, init={}, retried=false){
+  await stoicEnsureFresh();
+  const token = await stoicToken();
+  const r = await fetch(STOIC_API+path, { ...init,
+    headers: { ...(init.headers||{}),
+      ...(token ? { Authorization:'Bearer '+token } : {}) } });
+  if(r.status === 401 && !retried){
+    if(stoicRefresh){
+      stoicSessionCooldownUntil = 0;
+      await stoicRenewSession('refresh');
+      return stoicFetch(path, init, true);
+    }
+    if(token) await stoicSessionDead();
+  }
+  return r;
 }
 /* ========== Aceite dos Termos/Politica do STOIC (equivalente ao StoicLegalGate do stoic-kit) ========== */
 // Aceite versionado salvo na conta, nao no aparelho: aceitou num app, vale em
@@ -2266,7 +2464,7 @@ function stoicSetStatus(t){
   const c = document.getElementById('stoic-conta-status');
   if (c) c.textContent = stoicStatusText();
 }
-async function stoicSaveSession(token,username){ await Store.set('stoic-token',token); await Store.set('stoic-username',username); stoicUser=username; }
+async function stoicSaveSession(result,username){ await stoicApplySession(result, username); }
 async function stoicAfterLogin(){
   stoicCheckLegal();
   stoicSetStatus('conectado');
@@ -2286,8 +2484,8 @@ function stoicLogin(){
     if(key.type!=='stoic-key'||!key.username||!key.secretKey) throw new Error('Arquivo de chave inválido.');
     const {challenge}=await stoicApi('/auth/key/challenge',{method:'POST',body:JSON.stringify({username:key.username})});
     const sig=nacl.sign.detached(unb64(challenge),unb64(key.secretKey));
-    const r=await stoicApi('/auth/key/login',{method:'POST',body:JSON.stringify({username:key.username,signature:b64(sig)})});
-    await stoicSaveSession(r.token,r.user.username); stoicResetAccountCaches(); render(); stoicWinRefresh(); await stoicAfterLogin();
+    const r=await stoicApi('/auth/key/login',{method:'POST',body:JSON.stringify({username:key.username,signature:b64(sig),sessionMode:STOIC_SESSION_MODE})});
+    await stoicSaveSession(r,r.user.username); stoicResetAccountCaches(); render(); stoicWinRefresh(); await stoicAfterLogin();
   }catch(e){ alert(e.message); } };
   input.click();
 }
@@ -2298,18 +2496,31 @@ async function stoicRegister(){
   try{
     const pair=nacl.sign.keyPair();
     const key={type:'stoic-key',version:1,username,publicKey:b64(pair.publicKey),secretKey:b64(pair.secretKey)};
-    const r=await stoicApi('/auth/key/register',{method:'POST',body:JSON.stringify({username,publicKey:key.publicKey})});
+    const r=await stoicApi('/auth/key/register',{method:'POST',body:JSON.stringify({username,publicKey:key.publicKey,sessionMode:STOIC_SESSION_MODE})});
     const a=document.createElement('a');
     a.href=URL.createObjectURL(new Blob([JSON.stringify(key,null,2)],{type:'application/json'}));
     a.download=`stoic-key-${username}.json`; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
-    await stoicSaveSession(r.token,r.user.username); stoicResetAccountCaches(); render(); stoicWinRefresh(); stoicCheckLegal();
+    await stoicSaveSession(r,r.user.username); stoicResetAccountCaches(); render(); stoicWinRefresh(); stoicCheckLegal();
     alert('Conta criada. Guarde o arquivo de chave baixado: perder a chave é perder a conta.');
     scheduleStoicBackup(true);
   }catch(e){ alert(e.message); }
 }
 async function stoicLogout(){
   stoicHideLegal();
+  const refresh = stoicRefresh;
+  stoicRefresh = null;
+  stoicTokenExpiresAt = null;
+  stoicRefreshExpiresAt = null;
+  if(stoicRefreshTimer) clearTimeout(stoicRefreshTimer);
+  stoicRefreshTimer = null;
   await Store.set('stoic-token',null); await Store.set('stoic-username',null);
+  await stoicPersistSession();
+  if(refresh){
+    await stoicRawApi('/auth/session/logout',
+      { method:'POST',
+        body: JSON.stringify({ refreshToken: refresh }) })
+      .catch(() => {});
+  }
   stoicUser=null; stoicStatus='';
   chatConvs=null; chatMsgs=[]; chatFriend=null; chatDraft=''; chatUnread=0; chatError='';
   chatThreadOpen=false; stoicWinTab='conta'; stoicResetAccountCaches();
@@ -2324,10 +2535,10 @@ async function stoicFetchRemote(){
   const list=await stoicApi('/files?q=data.json&limit=100',{},true);
   const files=(list.files||[]).filter(f=>f.name==='data.json'&&f.appId===STOIC_APP&&!f.deletedAt)
     .sort((a,b)=>b.uploadedAt.localeCompare(a.uploadedAt)).slice(0,10);
-  const token=await stoicToken(); let best=null;
+  let best=null;
   for(const f of files){
     try{
-      const r=await fetch(`${STOIC_API}/files/${encodeURIComponent(f.id)}/download`,{headers:{Authorization:'Bearer '+token}});
+      const r=await stoicFetch(`/files/${encodeURIComponent(f.id)}/download`);
       if(!r.ok) continue;
       const env=JSON.parse(await r.text());
       if(env&&env.version===1&&env.data&&(!best||Date.parse(env.updatedAt)>Date.parse(best.updatedAt))) best={...env,fileIds:files.map(x=>x.id)};
@@ -2371,8 +2582,7 @@ async function stoicBackup(manual){
     const envelope={version:1,updatedAt,deviceId:await stoicDevice(),data:state};
     const form=new FormData();
     form.append('file',new Blob([JSON.stringify(envelope)],{type:'application/json'}),'data.json');
-    const token=await stoicToken();
-    const r=await fetch(`${STOIC_API}/files?app=${STOIC_APP}`,{method:'POST',headers:{Authorization:'Bearer '+token},body:form});
+    const r=await stoicFetch(`/files?app=${STOIC_APP}`,{method:'POST',body:form});
     const d=await r.json().catch(()=>({}));
     if(!r.ok||!d.id) throw new Error(d.error||d.message||('Upload falhou ('+r.status+')'));
     for(const id of (remote?.fileIds||[])) stoicApi('/files/'+encodeURIComponent(id),{method:'DELETE'},true).catch(()=>{});
@@ -2385,7 +2595,15 @@ async function stoicBackup(manual){
 }
 async function initStoicBackup(){
   stoicUser=await Store.get('stoic-username');
-  if(!stoicUser||!(await stoicToken())){ stoicUser=null; return; }
+  stoicRefresh=await Store.get('stoic-refresh-token');
+  stoicTokenExpiresAt=stoicParseExpiry(
+    await Store.get('stoic-token-expires-at'));
+  stoicRefreshExpiresAt=stoicParseExpiry(
+    await Store.get('stoic-refresh-expires-at'));
+  if(!stoicUser||(!(await stoicToken())&&!stoicRefresh)){
+    stoicUser=null; return;
+  }
+  stoicScheduleRefresh();
   render();
   stoicCheckLegal();
   chatTick();
@@ -2658,9 +2876,8 @@ function renderStoicWindow(){
 async function stoicAvatarUrl(username){
   if (username in avatarCache) return avatarCache[username];
   try {
-    const token = await stoicToken();
-    const r = await fetch(`${STOIC_API}/users/${encodeURIComponent(username)}/avatar`,
-      { headers: { Authorization: 'Bearer ' + token } });
+    const r = await stoicFetch(
+      `/users/${encodeURIComponent(username)}/avatar`);
     avatarCache[username] = r.ok ? URL.createObjectURL(await r.blob()) : null;
   } catch { avatarCache[username] = null; }
   return avatarCache[username];
@@ -2763,9 +2980,7 @@ async function stoicLoadProfile(){
     profileError = '';
     if (profileAvatarUrl) { URL.revokeObjectURL(profileAvatarUrl); profileAvatarUrl = null; }
     if (profileData.hasAvatar) {
-      const token = await stoicToken();
-      const resp = await fetch(`${STOIC_API}/auth/profile/avatar`,
-        { headers: { Authorization: 'Bearer ' + token } });
+      const resp = await stoicFetch('/auth/profile/avatar');
       if (resp.ok) profileAvatarUrl = URL.createObjectURL(await resp.blob());
     }
   } catch { profileError = 'Não consegui carregar o perfil agora.'; }

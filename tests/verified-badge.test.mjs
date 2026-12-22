@@ -12,5 +12,5 @@ test("selo verificado colado ao nome", () => {
   assert.match(main, /Conta verificada/);
   assert.match(main, /#1d9bf0/);
   assert.match(main, /verified !== true|verified===true/);
-  assert.match(read("../sw.js"), /gerente-glp-v9/);
+  assert.match(read("../sw.js"), /gerente-glp-v10/);
 });

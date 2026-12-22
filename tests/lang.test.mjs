@@ -18,5 +18,5 @@ test('lang pt-BR fixo, interface so em portugues', () => {
   assert.ok(!/id="lang(uage)?[-"]/.test(html), 'sem seletor de idioma');
   // Controles vizinhos continuam presentes.
   assert.ok(html.includes('<title>Gerente GLP</title>'));
-  assert.ok(sw.includes("const CACHE = 'gerente-glp-v9';"));
+  assert.ok(sw.includes("const CACHE = 'gerente-glp-v10';"));
 });
