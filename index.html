@@ -2400,6 +2400,17 @@ async function initStoicBackup(){
 let chatConvs=null, chatMsgs=[], chatFriend=null, chatDraft='', chatUnread=0,
     chatError='', chatHasMore=false, chatPollTimer=null, chatSending=false, chatThreadOpen=false;
 const chatName=c=>(c&&c.displayName)||('@'+(c?c.username:''));
+// Selo verificado: circulo azul com check, colado ao nome.
+// verified ausente/false (backend antigo) = nada aparece.
+const isVerifiedPerson=p=>!!p&&p.verified===true&&
+  !(p.verifiedUntil&&Date.parse(p.verifiedUntil)<=Date.now());
+const verifiedBadgeHtml=p=>isVerifiedPerson(p)
+  ? ' <span role="img" aria-label="Conta verificada" title="Conta verificada" '+
+    'style="display:inline-flex;align-items:center;justify-content:center;'+
+    'width:16px;height:16px;border-radius:50%;background:#1d9bf0;color:#fff;'+
+    'font-size:11px;font-weight:bold;line-height:16px;vertical-align:-3px;'+
+    'flex-shrink:0">\u2713</span>'
+  : '';
 const chatBadge=()=>chatUnread?` <span class="badge">${chatUnread>99?'99+':chatUnread}</span>`:'';
 function chatTime(iso){
   const d=new Date(iso); if(isNaN(d)) return '';
@@ -2426,7 +2437,7 @@ function chatListHtml(){
     <span class="muted">O chat é só entre amigos aceitos da conta STOIC. Adicione amigos na aba Amigos aqui da janela e eles aparecem aqui.</span></div>`;
   return chatConvs.map(c=>`
     <button class="card chat-row" data-action="open-thread" data-user="${esc(c.username)}">
-      <span class="row"><strong>${esc(chatName(c))}</strong>${c.unread?`<span class="badge">${c.unread}</span>`:''}</span>
+      <span class="row"><strong>${esc(chatName(c))}${verifiedBadgeHtml(c)}</strong>${c.unread?`<span class="badge">${c.unread}</span>`:''}</span>
       <span class="muted chat-last">${c.lastMessage?esc((c.lastMessage.mine?'Você: ':'')+c.lastMessage.text):'Sem mensagens ainda'}</span>
       ${c.lastMessage?`<span class="muted chat-when">${chatTime(c.lastMessage.createdAt)}</span>`:''}
     </button>`).join('');
@@ -2554,7 +2565,7 @@ function stoicChatHtml(){
     <div id="chat-list" class="chat-list">${chatListHtml()}</div>`;
   return `
     <div class="row"><button class="mini" data-action="chat-back">← Conversas</button>
-      <strong>${esc(chatFriend?chatName(chatFriend):('@'+nav.chatUser))}</strong><span></span></div>
+      <strong>${esc(chatFriend?chatName(chatFriend):('@'+nav.chatUser))}${verifiedBadgeHtml(chatFriend)}</strong><span></span></div>
     <div class="chat-wrap">
       <div id="chat-msgs" class="chat-msgs">${chatMsgsHtml()}</div>
       <div class="chat-composer">
@@ -2665,7 +2676,7 @@ function stoicPersonHtml(person, actionsHtml){
   return `<div class="card stoic-person">
     <span class="stoic-avatar">${person.hasAvatar
       ? `<img data-avatar="${esc(person.username)}" alt="">` : stoicInitial(person)}</span>
-    <span class="who"><strong>${esc(person.displayName || ('@' + person.username))}${person.isAdmin ? ' 👑' : ''}</strong>
+    <span class="who"><strong>${esc(person.displayName || ('@' + person.username))}${verifiedBadgeHtml(person)}${person.isAdmin ? ' 👑' : ''}</strong>
       <span class="muted">@${esc(person.username)}${person.status ? ' · ' + esc(person.status) : ''}</span></span>
     <span class="acts">${actionsHtml}</span></div>`;
 }
@@ -2767,7 +2778,7 @@ function stoicProfileHtml(){
   return `<div class="card" style="align-items:center">
       <span class="stoic-avatar big">${profileAvatarUrl
         ? `<img src="${profileAvatarUrl}" alt="Foto de perfil">` : stoicInitial(profileData)}</span>
-      <strong>@${esc(profileData.username)}${profileData.isAdmin ? ' 👑' : ''}</strong>
+      <strong>@${esc(profileData.username)}${verifiedBadgeHtml(profileData)}${profileData.isAdmin ? ' 👑' : ''}</strong>
       <div class="btns" style="align-self:stretch">
         <button data-action="profile-photo" ${profileBusy ? 'disabled' : ''}>Escolher foto (até 256 KB)</button>
         ${profileData.hasAvatar ? `<button class="danger" data-action="profile-photo-remove" ${profileBusy ? 'disabled' : ''}>Remover foto</button>` : ''}

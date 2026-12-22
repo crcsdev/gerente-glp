@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Testes lang e SEO pt-BR
-        run: node --test tests/lang.test.mjs tests/seo.test.mjs
+        run: node --test tests/lang.test.mjs tests/seo.test.mjs tests/verified-badge.test.mjs
       - name: Setup SSH
         run: |
           mkdir -p ~/.ssh

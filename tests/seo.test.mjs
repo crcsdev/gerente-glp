@@ -59,5 +59,5 @@ test('sitemap so com a home e robots.txt real', () => {
   const robots = read('robots.txt');
   assert.ok(robots.includes('User-agent: *'));
   assert.ok(robots.includes('Sitemap: https://glp.crcs.pro/sitemap.xml'));
-  assert.ok(read('sw.js').includes("const CACHE = 'gerente-glp-v8';"));
+  assert.ok(read('sw.js').includes("const CACHE = 'gerente-glp-v9';"));
 });
