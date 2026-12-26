@@ -30,6 +30,6 @@ test('contrato refresh-v1 completo', () => {
   assert.match(src, /stoicFetch\('\/auth\/profile\/avatar'\)/);
   assert.ok(!src.includes("headers:{Authorization:'Bearer '+token}"),
     'sem fetch autenticado fora do stoicFetch');
-  assert.ok(sw.includes("const CACHE = 'gerente-glp-v11';"),
+  assert.ok(sw.includes("const CACHE = 'gerente-glp-v12';"),
     'cache bumpado');
 });

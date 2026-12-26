@@ -2233,6 +2233,47 @@ function importBackup() {
 const STOIC_API = 'https://stoic.crcs.pro/api';
 const STOIC_APP = 'gerente-glp';
 let stoicUser = null, stoicStatus = '', stoicTimer = null, stoicBusy = false, stoicSuppress = false;
+/* Status visivel do backup (trava contra backup recusado em
+   silencio, igual ao stoic-kit): ultimo sucesso e inicio da
+   falha guardados no aparelho; a linha da conta sempre mostra
+   "Backup salvo as HH:MM" ou "Backup falhando desde DD/MM
+   (motivo)" com botao Tentar de novo. */
+let stoicBackupRecord = { lastSuccessAt:null, failingSince:null, failureReason:null };
+function stoicBackupReason(e){
+  const msg = String(e?.message || e || '').toLowerCase();
+  if(e?.status === 413 || /quota|cota|storage.*(full|exceeded)|sem espa/.test(msg)) return 'cota cheia';
+  if(typeof e?.status === 'number' && e.status > 0) return 'servidor recusou';
+  if(e instanceof TypeError || /network|fetch|offline|sem conex|timed? ?out|abort/.test(msg)) return 'sem conexão';
+  return 'motivo desconhecido';
+}
+async function stoicRecordBackupSuccess(){
+  stoicBackupRecord = { lastSuccessAt:new Date().toISOString(), failingSince:null, failureReason:null };
+  await Store.set('stoic-backup-status', stoicBackupRecord).catch(()=>{});
+  stoicSetStatus('');
+}
+async function stoicRecordBackupFailure(e){
+  stoicBackupRecord = {
+    lastSuccessAt: stoicBackupRecord.lastSuccessAt,
+    failingSince: stoicBackupRecord.failingSince || new Date().toISOString(),
+    failureReason: stoicBackupReason(e),
+  };
+  await Store.set('stoic-backup-status', stoicBackupRecord).catch(()=>{});
+  stoicSetStatus('');
+}
+function stoicBackupLine(){
+  const r = stoicBackupRecord;
+  const hhmm = iso => new Date(iso).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
+  const ddmm = iso => new Date(iso).toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'});
+  if(r.failingSince)
+    return 'Backup falhando desde ' + ddmm(r.failingSince) + ' (' + (r.failureReason || 'motivo desconhecido') + ')';
+  if(r.lastSuccessAt){
+    const d = new Date(r.lastSuccessAt), now = new Date();
+    const hoje = d.getFullYear()===now.getFullYear() && d.getMonth()===now.getMonth() && d.getDate()===now.getDate();
+    return hoje ? 'Backup salvo às ' + hhmm(r.lastSuccessAt)
+      : 'Backup salvo em ' + ddmm(r.lastSuccessAt) + ' às ' + hhmm(r.lastSuccessAt);
+  }
+  return 'Backup ainda não foi salvo neste aparelho';
+}
 let stoicWinOpen = false, stoicWinTab = 'conta';
 try { if (window.nacl && crypto.getRandomValues) nacl.setPRNG((x,n)=>crypto.getRandomValues(x.subarray(0,n))); } catch {}
 const b64 = bytes => { let b=''; for (let i=0;i<bytes.length;i+=0x8000) b+=String.fromCharCode(...bytes.subarray(i,i+0x8000)); return btoa(b); };
@@ -2501,7 +2542,7 @@ async function stoicAcceptLegal(){
 }
 function stoicStatusText(){
   return stoicUser
-    ? '@' + stoicUser + ' · ' + (stoicStatus || 'backup automático a cada alteração')
+    ? '@' + stoicUser + ' · ' + (stoicStatus || stoicBackupLine())
     : (stoicStatus || 'sem login — entre com sua chave para o backup subir sozinho');
 }
 // Aba Conta da janela STOIC: mesma sessao/chave do backup de sempre
@@ -2512,7 +2553,7 @@ function stoicContaHtml(){
     <button data-action="stoic-register">Criar conta</button></div></div>`;
   return `<div class="card"><strong>Conta STOIC</strong>
     <span class="muted" id="stoic-conta-status">${esc(stoicStatusText())}</span>
-    <div class="btns"><button data-action="stoic-backup-now">Salvar agora</button>
+    <div class="btns"><button data-action="stoic-backup-now">${stoicBackupRecord.failingSince ? 'Tentar de novo' : 'Salvar agora'}</button>
     <button data-action="stoic-load">Carregar da conta</button></div>
     <button data-action="stoic-logout">Sair</button></div>`;
 }
@@ -2522,6 +2563,7 @@ function stoicSetStatus(t){
   if (el) el.textContent = stoicStatusText();
   const c = document.getElementById('stoic-conta-status');
   if (c) c.textContent = stoicStatusText();
+  try { stoicWinRefresh(); } catch {}
 }
 async function stoicSaveSession(result,username){ await stoicApplySession(result, username); }
 async function stoicAfterLogin(){
@@ -2610,7 +2652,7 @@ async function stoicApplyRemote(remote){
   stoicSuppress=true;
   state=migrate(remote.data); normalizeState(state); nav.screen='companies';
   await Store.set('state',state); await Store.set('stoic-base',remote.updatedAt); await Store.set('stoic-pending',false);
-  stoicSuppress=false; resetCache(); render(); stoicSetStatus('carregado da conta');
+  stoicSuppress=false; resetCache(); render(); stoicRecordBackupSuccess();
 }
 async function stoicLoadRemote(manual){
   try{
@@ -2643,16 +2685,21 @@ async function stoicBackup(manual){
     form.append('file',new Blob([JSON.stringify(envelope)],{type:'application/json'}),'data.json');
     const r=await stoicFetch(`/files?app=${STOIC_APP}`,{method:'POST',body:form});
     const d=await r.json().catch(()=>({}));
-    if(!r.ok||!d.id) throw new Error(d.error||d.message||('Upload falhou ('+r.status+')'));
+    if(!r.ok||!d.id){ const e=new Error(d.error||d.message||('Upload falhou ('+r.status+')')); e.status=r.status; e.code=d.code||null; throw e; }
     for(const id of (remote?.fileIds||[])) stoicApi('/files/'+encodeURIComponent(id),{method:'DELETE'},true).catch(()=>{});
     await Store.set('stoic-base',updatedAt); await Store.set('stoic-pending',false);
-    stoicSetStatus('salvo '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}));
+    await stoicRecordBackupSuccess();
   }catch(e){
-    stoicSetStatus('pendente, tento de novo em 1 hora');
+    await stoicRecordBackupFailure(e);
     if(manual) alert(e.message);
   }finally{ stoicBusy=false; }
 }
 async function initStoicBackup(){
+  const savedStatus=await Store.get('stoic-backup-status').catch(()=>null);
+  if(savedStatus && typeof savedStatus==='object')
+    stoicBackupRecord={ lastSuccessAt:savedStatus.lastSuccessAt||null,
+      failingSince:savedStatus.failingSince||null,
+      failureReason:savedStatus.failureReason||null };
   stoicUser=await Store.get('stoic-username');
   stoicRefresh=await Store.get('stoic-refresh-token');
   stoicTokenExpiresAt=stoicParseExpiry(
